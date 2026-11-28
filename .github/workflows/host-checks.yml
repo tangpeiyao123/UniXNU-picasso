@@ -87,6 +87,13 @@ jobs:
           python3 scripts/check-picasso-ui-trust.py --output out/picasso/host-checks/ui-trust
           cp out/picasso/host-checks/ui-trust/results.json out/picasso/logs/ui-trust-host.json
 
+      # Q2 V1: offline, host-only self-consistency of the App wiring. No SDK,
+      # clang or prepared XNU tree needed; safe on both ubuntu and macos runners.
+      - name: Check Q2 V1 App wiring self-consistency
+        run: |
+          python3 -B scripts/check-q2-v1.py --json out/picasso/logs/q2-v1.json
+          python3 -B scripts/check-q2-app.py --self-test
+
       - name: Check board firmware manifests and local staging
         run: |
           python3 -B scripts/check-picasso-firmware-layout.py --output out/picasso/host-checks/firmware-layout

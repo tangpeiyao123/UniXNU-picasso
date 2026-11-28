@@ -24,6 +24,15 @@ GPU_FILES = {
     'addons/NativeAdrenoMetal.publish': 0o644,
     'addons/NativeAdrenoMetal.clients': 0o644,
 }
+# Q2 V1: the real thin arm64 MH_EXECUTE App built by build-q2-hello-app.py.
+# Per §8.5 the installer writes plain files only and the App is a single
+# binary, so the payload carries ONE entry, `q2hello` (mode 0755), appended
+# AFTER the 22 existing media files (index 22). The Info.plist is validated
+# offline by check-q2-app.py against the built bundle. The existing
+# audio/GPU/UI/Bluetooth index assignments are unchanged; addon count 22 -> 23.
+Q2_ENTRY = 'q2hello'
+Q2_MODE = 0o755
+Q2_TRUST_PREFIX = 'picasso:q2:'
 GPU_ARGS = ['sheng-gpu=4', 'sheng-gpu-metal=1', 'sheng-gpu-addon=1',
             'sheng-dpu-scanout=2', 'sheng-gpu-perf-index=4', 'sheng-gpu-gl=1',
             'glwait=0', 'glhooks=1']
@@ -100,12 +109,40 @@ def unpack(blob):
     return result
 
 
+def q2_app_bytes():
+    """Deterministically construct the Q2 Hello executable (no Xcode needed).
+
+    Loaded by path because the generator filename contains a hyphen. The bytes
+    are identical on Windows and macOS, so CI and offline verification derive
+    the same cdhash.
+    """
+    import importlib.util
+    generator = ROOT / 'scripts' / 'build-q2-hello-app.py'
+    spec = importlib.util.spec_from_file_location('build_q2_hello_app', generator)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.build_executable()
+
+
+def q2_trust_module(cdhash):
+    """Build a standalone trust module holding exactly one kind=2 entry.
+
+    Refer to picasso_ci_media.trust_module:129. This is a NEW module appended
+    after the six existing media modules; it never rewrites their entries.
+    """
+    digest = bytes.fromhex(cdhash)
+    module = struct.pack('<I16sI', 2, uuid.uuid5(uuid.NAMESPACE_URL,
+        Q2_TRUST_PREFIX + cdhash).bytes, 1)
+    return module + digest + bytes([2, 0, 0, 0])
+
+
 def pack(files):
     from picasso_audio_payload import load
     hal = load(ROOT / 'scripts/build-picasso-audio-hal.py')
     from picasso_runtime_ui import FILE
     from picasso_bluetooth_payload import FILES
-    expected = list(hal.AUDIO_FILES.items()) + list(GPU_FILES.items()) + [(FILE, 0o644)] + list(FILES.items())
+    expected = (list(hal.AUDIO_FILES.items()) + list(GPU_FILES.items()) +
+                [(FILE, 0o644)] + list(FILES.items()) + [(Q2_ENTRY, Q2_MODE)])
     if [(name, mode) for name, mode, _ in files] != expected:
         raise ValueError('Require exact ordered audio and GL files')
     body = bytearray()
@@ -119,14 +156,16 @@ def pack(files):
 
 def identity(data):
     from picasso_ui_trust import library_identity
-    # The release has one MH_BUNDLE and three dylibs. Signed bytes stay intact.
-    # Keep the existing Data recipe's verifier byte-identical; adapt only its
-    # accepted Mach-O kind, and retain every code-page signature check.
+    # V1 (§9.9): the release has one MH_BUNDLE + three dylibs (kind 6/8) and now
+    # also the Q2 Hello MH_EXECUTE (kind 2). Signed bytes stay intact. Keep the
+    # existing verifier byte-identical; adapt only its accepted Mach-O kinds,
+    # and retain every code-page signature check. The cdhash derivation is the
+    # same sha256(CodeDirectory)[:20] that check-q2-app.py uses.
     source = inspect.getsource(library_identity)
     if source.count('kind != 6') != 1:
         raise ValueError('Changed signature verifier contract')
     ns = dict(library_identity.__globals__)
-    exec(source.replace('kind != 6', 'kind not in (6, 8)'), ns)
+    exec(source.replace('kind != 6', 'kind not in (2, 6, 8)'), ns)
     return ns['library_identity'](data)
 
 
@@ -181,10 +220,19 @@ def make(work):
     import picasso_bluetooth_payload as bluetooth
     bt_files, bt_module, bt_report = bluetooth.make(work)
     files += bt_files
-    addon, trust = pack(files), bundle(audio_modules + [gpu_module, bt_module])
+    # Q2 V1: append the single MH_EXECUTE App binary and a NEW standalone
+    # trust module holding only its cdhash. The six existing modules and all
+    # their entry semantics are untouched.
+    q2_bytes = q2_app_bytes()
+    q2_id = identity(q2_bytes)
+    q2_module = q2_trust_module(q2_id['cdhash'])
+    files += [(Q2_ENTRY, Q2_MODE, q2_bytes)]
+    addon, trust = pack(files), bundle(audio_modules + [gpu_module, bt_module, q2_module])
     report = dict(passed=True, runtime_qualified=False, addon_sha256=digest(addon), trust_sha256=digest(trust),
         gpu_release_sha256=GPU_SHA, gpu_release_trust_sha256=GPU_TRUST_SHA, gpu_identities=identities, nativegl=gl_report,
-        original_modules_unchanged=True, audio_module_unchanged=True, exact_owned_entries=12, runtime_ui=runtime_report, bluetooth=bt_report,
+        original_modules_unchanged=True, audio_module_unchanged=True, exact_owned_entries=13, runtime_ui=runtime_report, bluetooth=bt_report,
+        q2=dict(cdhash=q2_id['cdhash'], sha256=digest(q2_bytes), bytes=len(q2_bytes), mode=Q2_MODE,
+                code_page_bytes=q2_id['code_page_bytes'], code_slots=q2_id['code_slots']),
         excluded_release_files=[n for n, _, _ in all_gpu if n not in GPU_FILES],
         files={n:dict(mode=m, bytes=len(data), sha256=digest(data)) for n, m, data in files})
     return addon, trust, report, ui, audio_identity

@@ -45,6 +45,14 @@ def main():
       assert(!picasso_media_addon_entry(13,13,rows[12].name,0644,true));
       assert(!picasso_media_addon_entry(13,12,0,0644,true));
       assert(!picasso_media_addon_entry(14,12,rows[12].name,0644,true));
+      /* Q2 V1: combined addon is 23 entries; index 22 is the kind=2 App. */
+      for(unsigned i=0;i<23;++i){
+        assert(picasso_media_addon_entry(23,i,rows[i].name,rows[i].mode,true));
+        assert(!picasso_media_addon_entry(23,i,rows[i].name,rows[i].mode,false));
+        assert(!picasso_media_addon_entry(23,i,rows[i].name,0777,true));
+      }
+      assert(!picasso_media_addon_entry(23,23,rows[22].name,rows[22].mode,true));
+      assert(!picasso_media_addon_entry(23,22,"q2hello/../bad",rows[22].mode,true));
       return 0;}
 '''
     (out/'whitelist.c').write_text(test)
@@ -53,11 +61,15 @@ def main():
         cmd=['clang-18','-Wall','-Wextra','-Werror',str(out/'whitelist.c'),'-o',str(exe)]
         if san:cmd+=['-fsanitize=address,undefined']
         subprocess.run(cmd,check=True);subprocess.run([str(exe)],check=True)
-    lib,build=ui.verify(a.work.resolve());assert files[-1]==(ui.FILE,0o644,lib)
+    lib,build=ui.verify(a.work.resolve());assert files[-2]==(ui.FILE,0o644,lib)
+    assert files[-1][0]==media.Q2_ENTRY and files[-1][1]==media.Q2_MODE
     import picasso_audio_payload as audio
     old=media.modules(audio.make(a.work.resolve())[0]);new=media.modules(trust)
     assert old[:2]==new[:2] and old[3]==new[3] and old[2]!=new[2]
     assert new[2][24:44].hex()==build['identity']['cdhash'] and len(new[2])==48
+    # Q2 V1: a standalone 7th trust module holds only the kind=2 App cdhash.
+    assert len(new)==7 and len(new[6])==48
+    assert new[6][24:44].hex()==report['q2']['cdhash']
     from picasso_ui_trust import library_identity
     bad=bytearray(lib);bad[500]^=1
     try:library_identity(bytes(bad))

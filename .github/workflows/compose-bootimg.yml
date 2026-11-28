@@ -228,6 +228,24 @@ jobs:
             "$(command -v python3)" -B scripts/picasso_media_payload.py check \
             --tree out/picasso/tree --work out/picasso --output out/picasso/logs/data-artifacts.json
 
+      # Q2 V1: verify the exact App bundle carried by the media addon. The
+      # executable is reconstructed deterministically by make(); this checks the
+      # prepared bundle is the same thin arm64 MH_EXECUTE with a valid ad-hoc
+      # SHA256 signature and the LS-required Info.plist keys.
+      - name: Verify Q2 Hello App bundle (thin arm64 + ad-hoc signature)
+        run: |
+          test -f out/picasso/q2-hello/Q2Hello.app/Info.plist
+          test -f out/picasso/q2-hello/Q2Hello.app/Q2Hello
+          python3 -B scripts/check-q2-app.py \
+            --app out/picasso/q2-hello/Q2Hello.app --mode 0o755 \
+            --json out/picasso/logs/q2-app-verify.json
+          python3 - <<'PY'
+          import json
+          r = json.load(open('out/picasso/logs/q2-app-verify.json'))
+          assert r['passed'], r
+          print('Q2 App cdhash=%s size=%d' % (r['app']['macho']['cdhash'], r['app']['macho']['size']))
+          PY
+
       - name: Check runtime memory and swap boundaries
         if: ${{ !inputs.fast }}
         run: |

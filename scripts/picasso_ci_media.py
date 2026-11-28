@@ -176,6 +176,13 @@ def verify(blob, work):
         raise ValueError('Original Bluetooth trust metadata differs')
     ids = {bytes.fromhex(i['cdhash']): metadata[0] if n == 'bluetoothd' else bytes([2, 0, 0, 0]) for n, i in bt.items()}
     modules.append(trust_module(ids, 'picasso:bluetooth:', ids))
+    # Q2 V1: append the independent kind=2 App trust module. Derive the cdhash
+    # from the exact signed bundle bytes with the same identity() used by make(),
+    # so Compose and CI agree on one algorithm.
+    q2_id = media.identity(files[media.Q2_ENTRY])
+    if q2_id['cdhash'] != r['q2']['cdhash']:
+        raise ValueError('Q2 App cdhash differs from Compose report')
+    modules.append(media.q2_trust_module(q2_id['cdhash']))
     if media.bundle(modules) != blob:
         raise ValueError('Media trust contains unexpected entries')
     return ui, audio_identity

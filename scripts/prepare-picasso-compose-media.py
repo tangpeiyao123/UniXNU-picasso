@@ -128,6 +128,10 @@ def main():
         ('build-picasso-audio-hal.py', ['--output', str(work / 'audio-hal')]),
         ('picasso_audio_payload.py', ['prepare', '--work', str(work)]),
         ('picasso_nativegl.py', ['--work', str(work)]),
+        # Q2 V1: generate the deterministic thin arm64 MH_EXECUTE App bundle.
+        # check-q2-app.py verifies it below; picasso_media_payload.make() later
+        # reconstructs the identical executable bytes for the addon/trust.
+        ('build-q2-hello-app.py', ['--output', str(work / 'q2-hello')]),
         ('picasso_media_payload.py', ['prepare', '--work', str(work)]),
     ):
         subprocess.run([sys.executable, '-B', str(ROOT / 'scripts' / script), *arguments], check=True)
