@@ -39,7 +39,9 @@ enum {
 struct picasso_mpss_glink_diag_result {
     int error;                 // 0 OK-write, -1 precondition failed (no write),
                                // -2 partition/item missing, -22 malformed,
-                               // -5 write/read IO error, -11 readback mismatch
+                               // -5 write/read IO error, -11 desc readback
+                               // mismatch (INVALID), -12 IPCC kick readback
+                               // mismatch (INVALID)
     uint32_t before[4];        // desc [TX tail, TX head, RX tail, RX head] pre-write
     uint32_t descId, txId, rxId;
     uint32_t descSize, txSize, rxSize;
@@ -47,8 +49,11 @@ struct picasso_mpss_glink_diag_result {
     uint32_t afterHead;        // desc+4 readback
     uint32_t afterRxHead;      // desc+12 last sample (peer-written; liveness signal)
     uint32_t kickValue;        // value written to IPCC
+    uint32_t ipccReadback;     // read-only readback of the IPCC register after
+                               // kick (evidence: write landed vs no MPSS reply)
     uint32_t sampCount;        // number of desc+12 samples taken in the window
-    uint32_t windowMs;         // configured sample window (5000)
+    uint32_t sampleCalls;      // number of on_sample callbacks actually fired
+    uint32_t windowMs;         // configured sample window (1000)
     uint32_t rx611Cmd0;        // first u32 of rx FIFO at detection/end (cmd in low 16)
     uint32_t rx611Cmd1;        // second u32 of rx FIFO (version/features)
     bool wrote;                // true only after all preconditions passed
@@ -58,12 +63,19 @@ struct picasso_mpss_glink_diag_result {
 
 // The IO bundle splits SMEM (read/write32/barrier) from the IPCC kick MMIO so
 // a host harness can assert the exact kick value and SMEM writes.
+// on_sample is OPTIONAL (null => skipped) so legacy callers stay compatible.
+// ipcc_read is a pure READ (no write): it lets the caller tell "our kick did
+// not land" apart from "kick landed but MPSS did not answer".
+typedef void (*picasso_mpss_glink_on_sample)(void *ctx, unsigned idx,
+        uint32_t afterRxHead, uint32_t cmd0, bool peerResponded, bool ackSeen);
 struct picasso_mpss_glink_diag_io {
     struct wlan_smem_io smem;                       // reader for SMEM reads
     int (*smem_write32)(void *, uint32_t, uint32_t);// SMEM 32-bit write
     void (*barrier)(void *);                        // memory barrier
     int (*ipcc_kick)(void *, uint32_t);             // IPCC write (value asserted)
+    int (*ipcc_read)(void *, uint32_t *);           // IPCC readback (pure read)
     void (*sleep_ms)(void *, uint32_t);             // sleep between samples (host: no-op)
+    picasso_mpss_glink_on_sample on_sample;         // per-sample progress sink
     void *context;
 };
 
@@ -73,7 +85,7 @@ static inline int picasso_mpss_glink_diag_write_version(
         const struct picasso_mpss_glink_diag_io *io,
         struct picasso_mpss_glink_diag_result *out) {
     if (!io || !io->smem.read || !io->smem_write32 || !io->barrier ||
-        !io->ipcc_kick || !io->sleep_ms || !out) return -22;
+        !io->ipcc_kick || !io->ipcc_read || !io->sleep_ms || !out) return -22;
     *out = picasso_mpss_glink_diag_result{};
     out->error = -22;
 
@@ -117,18 +129,26 @@ static inline int picasso_mpss_glink_diag_write_version(
     out->kickValue = PicassoMpssIpccKick;
     if (io->ipcc_kick(ctx, PicassoMpssIpccKick)) { out->error = -5; return -5; }
 
+    // Pure-read kick readback: NO write is added to the write set. A mismatch
+    // means the kick never landed -> INVALID, independent of any MPSS reply.
+    if (io->ipcc_read(ctx, &out->ipccReadback)) { out->error = -5; return -5; }
+    if (out->ipccReadback != PicassoMpssIpccKick) { out->error = -12; return -12; }
+
     // Readback only; no further writes. P1d sampled desc+12 ONCE immediately
-    // after kick (0ms window) -- a structural false negative: peer responds
-    // asynchronously (doorbell ~6.5ms, full transport ready ~10s, §9.30).
-    // Now sample desc+12 every 10ms for a 5000ms window (min of the 5000ms
-    // reference in hakios.wifi.c:3259 and the 10s full ready). On change, read
-    // rx611 first word to check for GLINK_VERSION_ACK (cmd=1).
+    // after kick (0ms window) -- a structural false negative. There is NO
+    // first-hand MPSS response-time data on this bring-up (the fast
+    // first-response figure in the references is an ADSP adsp_start
+    // measurement, not MPSS). The 1000ms window is an engineering compromise:
+    // long enough to cover a slow MPSS start, short enough that the blocking
+    // poll cannot collide with the device-reboot serial break that swallowed
+    // the P1e result line. Every sample is also emitted through on_sample so
+    // partial evidence survives a truncated capture.
     uint8_t head[4];
     if (wlan_smread(&io->smem, desc.offset + 4, head, 4)) { out->error = -5; return -5; }
     out->afterHead = wlan_sm32(head);
     if (out->afterHead != 8) { out->error = -11; return -11; } // our write didn't stick
 
-    const uint32_t pollStepMs = 10, pollWindowMs = 5000;
+    const uint32_t pollStepMs = 100, pollWindowMs = 1000;
     out->windowMs = pollWindowMs;
     for (uint32_t elapsed = 0; elapsed <= pollWindowMs; elapsed += pollStepMs) {
         // desc+12 (peer-written RX head): liveness signal.
@@ -150,6 +170,13 @@ static inline int picasso_mpss_glink_diag_write_version(
             out->rx611Cmd0 = cmd0;
             if (wlan_smread(&io->smem, rx.offset + 4, word, 4)) { out->error = -5; return -5; }
             out->rx611Cmd1 = wlan_sm32(word);
+        }
+        // Shard the evidence: emit BEFORE the break so the final sample is
+        // landed too. A truncated serial capture still keeps earlier lines.
+        if (io->on_sample) {
+            ++out->sampleCalls;
+            io->on_sample(ctx, out->sampCount - 1, out->afterRxHead, cmd0,
+                          out->peerResponded, out->ackSeen);
         }
         if (out->peerResponded && out->ackSeen) break;
         if (elapsed < pollWindowMs) io->sleep_ms(ctx, pollStepMs);

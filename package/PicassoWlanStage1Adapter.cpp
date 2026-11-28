@@ -172,6 +172,23 @@ int diagIpccKick(void *context, uint32_t value) {
     __asm__ volatile("dsb sy" ::: "memory");
     return 0;
 }
+// Pure-read side evidence for the kick: no MMIO write, so the write set stays
+// 3x smem_write32 + 1x ipcc_kick. A mismatch means the kick never landed.
+int diagIpccRead(void *context, uint32_t *out) {
+    auto *d = static_cast<DiagCtx *>(context);
+    if (!d || !d->ipccMapped || !d->ipcc.va || !out) return -22;
+    *out = *reinterpret_cast<volatile uint32_t *>(d->ipcc.va + 0x0c);
+    __asm__ volatile("dsb sy" ::: "memory");
+    return 0;
+}
+// Per-sample progress line. Printed while the window is still running so a
+// later port-lost truncation cannot swallow every observation: each 100ms
+// tick is already on the console. The aggregate result line stays as L1.
+void diagOnSample(void *, unsigned idx, uint32_t afterRxHead, uint32_t cmd0,
+                  bool peerResponded, bool ackSeen) {
+    IOLog("PICASSO_WLAN glink-liveness sample idx=%u rxHead=%08x cmd0=%08x peer=%u ack=%u\n",
+          idx, afterRxHead, cmd0, (unsigned)peerResponded, (unsigned)ackSeen);
+}
 uint64_t nowMs(void *) {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
@@ -635,6 +652,9 @@ static void diagSurveyPeer(AdapterCtx *ac, uint64_t now, int result) {
     // P1d: placed IMMEDIATELY after mpss-glink-check, before all read-only
     // survey dumps, because serial capture truncates at a fixed point later in
     // this function -- results must print inside the reliable early window.
+    // P1e: a 5s blocking poll pushed the result line into the reboot break and
+    // lost it, so the window is now 1000ms and each sample prints its own line
+    // immediately; a truncated capture still keeps the earlier shards.
     // Requires explicit boot-arg sheng-wlan-glink-liveness=1. Writes ONLY the
     // three fields pinned by review: TX FIFO 480 head0={0x00010000,0},
     // desc478+4=8, IPCC 0x40800c=0x20000; abort with ZERO writes if the ring
@@ -650,21 +670,23 @@ static void diagSurveyPeer(AdapterCtx *ac, uint64_t now, int result) {
             dio.smem_write32 = diagSmemWrite32;
             dio.barrier = diagBarrier;
             dio.ipcc_kick = diagIpccKick;
+            dio.ipcc_read = diagIpccRead;
             dio.sleep_ms = diagSleepMs;
+            dio.on_sample = diagOnSample;   // every 100ms tick lands on console
             dio.context = &dctx;
             picasso_mpss_glink_diag_result dro = {};
             int drc = picasso_mpss_glink_diag_write_version(&dio, &dro);
             IOLog("PICASSO_WLAN glink-liveness rc=%d error=%d wrote=%u "
                   "before=%08x/%08x/%08x/%08x desc=%u tx=%u rx=%u "
-                  "txHead=%u afterHead=%u afterRxHead=%u kick=%08x "
-                  "sampCount=%u windowMs=%u rx611=%08x/%08x "
+                  "txHead=%u afterHead=%u afterRxHead=%u kick=%08x ipccReadback=%08x "
+                  "sampCount=%u sampleCalls=%u windowMs=%u rx611=%08x/%08x "
                   "peerResponded=%u ackSeen=%u\n",
                   drc, dro.error, (unsigned)dro.wrote,
                   dro.before[0], dro.before[1], dro.before[2], dro.before[3],
                   dro.descId, dro.txId, dro.rxId,
                   dro.txHeadWritten, dro.afterHead, dro.afterRxHead,
-                  dro.kickValue, dro.sampCount, dro.windowMs,
-                  dro.rx611Cmd0, dro.rx611Cmd1,
+                  dro.kickValue, dro.ipccReadback, dro.sampCount, dro.sampleCalls,
+                  dro.windowMs, dro.rx611Cmd0, dro.rx611Cmd1,
                   (unsigned)dro.peerResponded, (unsigned)dro.ackSeen);
         } else {
             IOLog("PICASSO_WLAN glink-liveness abort: IPCC map failed (no writes)\n");

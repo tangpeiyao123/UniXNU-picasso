@@ -36,9 +36,16 @@ extern "C" {
 
 // Bounded QMI transaction record. TLVs are inspected but never invented: only
 // the two indications already defined by step1 (FW_READY / MSA_READY) are used.
+//
+// LEGACY step1 reconstruction counts (WlanFirmware.h:157-165). These describe
+// only the OLD W_REQ_* handshake reconstructed from stock kernel strings --
+// "evidence, not a captured trace" (WlanFirmware.h:151-156). They are NOT the
+// real QMI message set and are NOT what execute() drives any more; kept solely
+// so legacy host references keep compiling. The authoritative QMI message ids
+// and order live in PicassoWlfwMsgId / picasso_wlfw_sequence[] below.
 enum {
-    PicassoWlanWlfwRequests = 7,      // WlanFirmware.h:157-165 enumeration size
-    PicassoWlanWlfwIndications = 2,   // FW_READY / MSA_READY
+    PicassoWlanWlfwRequests = 7,      // LEGACY step1 W_REQ_* count, evidence not trace
+    PicassoWlanWlfwIndications = 2,   // LEGACY FW_READY / MSA_READY
     PicassoWlanWlfwTlvMax = 8,        // bounded TLV inspection per response
     PicassoWlanWlfwDiscoveryAddrMax = 16
 };
@@ -98,6 +105,8 @@ struct PicassoWlanWlfwState {
     unsigned discoveryPolls;
     unsigned retransmits;
     unsigned tlvSeen;
+    unsigned nocbDone;        // NoCb local-action steps completed (0..3)
+    unsigned nocbMissingStep; // 1-based canonical index of first missing NoCb callback, 0 = none
     bool discovered;
     bool ready;
     bool msaReady;
@@ -106,13 +115,14 @@ struct PicassoWlanWlfwState {
     bool hardwareTouched;    // must remain false in this skeleton
 };
 
-// ---- First-hand WLFW QMI message ids + canonical sequence (P1 protocol prep) ----
+// ---- First-hand WLFW QMI message ids + canonical sequence ----
 // Source: ath10k-ct qmi_wlfw_v01.h:10-11 and qmi.c (one-hand WCN3990/ath10k),
 // cross-checked by the Trogdor WCN3990 plan. These are QMI message ids, NOT the
-// step1 W_REQ_* enum numbers used by the offline skeleton below. They are
-// recorded here as PROTOCOL REFERENCE ONLY: picasso_wlan_wlfw_execute() still
-// drives the step1 W_REQ_* sequence unchanged, and no constant here is wired
-// into a real transport. See BRINGUP_STATE.md §9.10 and wifi-qmi-wlfw-research.md.
+// legacy step1 W_REQ_* enum numbers. BRINGUP_STATE.md §9.10 and
+// wifi-qmi-wlfw-research.md record the one-hand order; the table below is now
+// the single source of truth. picasso_wlan_wlfw_execute() drives THIS table over
+// the injected Io. No message id here is fabricated as a service id and no QMI
+// packet goes to hardware: identification still requires on-device discovery.
 enum PicassoWlfwMsgId : uint32_t {
     PicassoWlfwMsgIndRegister = 0x20, // QMI_WLFW_IND_REGISTER_REQ
     PicassoWlfwMsgFwReadyInd  = 0x21, // indication (not a request)
@@ -125,16 +135,32 @@ enum PicassoWlfwMsgId : uint32_t {
     PicassoWlfwMsgMsaReady    = 0x2e,
     PicassoWlfwMsgHostCap     = 0x34,
 };
+
+// QMI_WLFW_IND_REGISTER_REQ (0x20) -- field slots with one-hand semantics:
+//   client_id         : QMI client identifier for this service binding
+//   fw_ready_enable   : enable the FW_READY indication   (0x21)
+//   msa_ready_enable  : enable the MSA_READY indication  (0x2e)
+// The concrete on-wire TLV type numbers for these fields are NOT in any local
+// first-hand source, so NO numeric value is guessed here. The offline skeleton
+// passes only injected placeholders and MUST NOT invent enable-bit semantics;
+// a real on-device adapter resolves them from discovery + firmware policy.
+// See wifi-qmi-wlfw-research.md §2 for the one-hand field names.
+enum PicassoWlfwIndRegField : uint32_t {
+    PicassoWlfwIndRegClientId       = 0, // slot only, no wire value assigned
+    PicassoWlfwIndRegFwReadyEnable  = 0, // slot only, no wire value assigned
+    PicassoWlfwIndRegMsaReadyEnable = 0, // slot only, no wire value assigned
+};
 enum PicassoWlfwSeqKind : uint32_t {
     PicassoWlfwSeqRequest = 0, // send_request callback boundary
     PicassoWlfwSeqInd     = 1, // wait_indication callback boundary
-    PicassoWlfwSeqNoCb    = 2, // NO callback boundary in PicassoWlanWlfwIo
+    PicassoWlfwSeqNoCb    = 2, // local action, NO QMI wire (has a dedicated Io callback)
     PicassoWlfwSeqPlan    = 3, // pure page arithmetic, no QMI wire
 };
 struct PicassoWlfwSeqStep { const char *phase; uint32_t msgId; uint32_t kind; };
-// Canonical one-hand order. Three steps have no callback boundary in the
-// injected Io (SCM assign_mem, BDF_DOWNLOAD, CAL_REPORT): completing the real
-// switch-over requires extending PicassoWlanWlfwIo and is a P2+ decision.
+// Canonical one-hand order and the single source of truth for execute().
+// Three steps carry no QMI message id (SCM assign_mem, BDF_DOWNLOAD, CAL_REPORT);
+// they are NOT silent skips -- each now has a dedicated local-action callback in
+// PicassoWlanWlfwIo, and execute() fails closed if that callback is absent.
 static const PicassoWlfwSeqStep picasso_wlfw_sequence[] = {
     {"ind-register", PicassoWlfwMsgIndRegister, PicassoWlfwSeqRequest},
     {"host-cap",     PicassoWlfwMsgHostCap,     PicassoWlfwSeqRequest},
@@ -201,6 +227,17 @@ struct PicassoWlanWlfwIo {
 
     // Optional auxiliary-service presence query (names only). May be null.
     int (*query_presence)(void *ctx, struct PicassoWlanWlfwServicePresence *out);
+
+    // ---- NoCb local-action boundaries (canonical steps 4 / 8 / 9) ----
+    // These three canonical steps have NO QMI message on the wire but DO have a
+    // local action: SCM assign_mem (SMR/S2CR mapping plan), BDF_DOWNLOAD and
+    // CAL_REPORT. No message id is fabricated for them; each is an explicit
+    // callback boundary so "no QMI, local action only" is expressible and host
+    // assertable. Return 0 on completion, negative on failure. A null callback
+    // is NOT silently treated as done -- execute() fails closed (see impl).
+    int (*scm_assign_mem)(void *ctx);  // step 4, PLAN only, NO MMIO in skeleton
+    int (*bdf_download)(void *ctx);    // step 8, board data (TQFTP in real adapter)
+    int (*cal_report)(void *ctx);      // step 9, calibration report
 
     void (*sleep)(void *ctx, unsigned ms);
     uint64_t (*now)(void *ctx);
