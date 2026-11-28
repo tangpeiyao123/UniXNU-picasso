@@ -32,7 +32,7 @@
      if (index < 4) return picasso_audio_addon_entry(4, index, name, mode);
      return name && !strcmp(name, names[index - 4]) && mode == modes[index - 4];
  }
-@@ -7866,7 +7877,7 @@
+@@ -7866,7 +7876,7 @@
      uint32_t gpu = 0;
      PE_parse_boot_argn("sheng-gpu-addon", &gpu, sizeof(gpu));
      if (!native_gpu_addon_failed && (native_gpu_addon_files == 4 ||
@@ -41,7 +41,7 @@
          picasso_audio_route_mount(p, scratch, &stage, &status);
          if (stage == 5 && !status) picasso_audio_addon_mount(p, scratch, &stage, &status);
      }
-@@ -9382,7 +9393,7 @@
+@@ -9382,7 +9392,7 @@
  /* Validate the entire upper directory before giving it a system view. This
   * boot-only seed is not a general library overlay or a writable plugin path. */
  static int
@@ -50,7 +50,7 @@
  {
      char *buffer = kalloc_data(4096, Z_WAITOK);
      uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
-@@ -9406,16 +9417,17 @@
+@@ -9406,16 +9416,17 @@
              int dot = entry->d_namlen == 1 && entry->d_name[0] == '.';
              int dotdot = entry->d_namlen == 2 && !memcmp(entry->d_name, "..", 2);
              if (!dot && !dotdot) {
@@ -73,7 +73,7 @@
      if (uio) uio_free(uio);
      if (buffer) kfree_data(buffer, 4096);
      return error;
-@@ -9425,23 +9437,26 @@
+@@ -9425,23 +9436,26 @@
  picasso_ui_library_prepare(bool runtime)
  {
      const char *paths[] = {"/private/var/picasso", "/private/var/picasso/usr-lib",
@@ -105,7 +105,7 @@
              VATTR_SET(&va, va_uid, 0);
              VATTR_SET(&va, va_gid, 0);
              error = vnode_setattr(vp, &va, ctx);
-@@ -9451,7 +9466,7 @@
+@@ -9451,7 +9464,7 @@
                  error = vnode_getattr(vp, &va, ctx);
                  if (!error && (!VATTR_IS_SUPPORTED(&va, va_mode) || !VATTR_IS_SUPPORTED(&va, va_uid) ||
                      !VATTR_IS_SUPPORTED(&va, va_gid) || va.va_uid || va.va_gid ||
@@ -114,7 +114,7 @@
              }
          }
          vnode_put(vp);
-@@ -9802,7 +9817,7 @@
+@@ -9802,7 +9815,7 @@
      uint32_t audio = 0, gpu = 0;
      PE_parse_boot_argn("picasso-audio-addon", &audio, sizeof(audio));
      PE_parse_boot_argn("sheng-gpu-addon", &gpu, sizeof(gpu));
@@ -123,7 +123,7 @@
      if (runtime && (native_gpu_addon_failed || native_gpu_addon_error)) {
          printf("PICASSO_INJECT runtime UI addon failed error=%d\n", native_gpu_addon_error); return;
      }
-@@ -9816,6 +9831,47 @@
+@@ -9816,6 +9829,47 @@
      if (runtime) printf("PICASSO_INJECT runtime UI view stage=%d error=%d\n", stage, status);
      printf("PICASSO_INJECT view stage=%d error=%d path=%s\n", stage, status, library);
  }
@@ -171,7 +171,7 @@
  #endif
  
  
-@@ -9898,6 +9954,7 @@
+@@ -9898,6 +9952,7 @@
  	if (!error) native_picasso_apps_mount(p, scratch);
  	if (!error) picasso_ui_library_mount(p, scratch);
 +	if (!error) picasso_bluetooth_mount(p, scratch);
@@ -181,7 +181,7 @@
  done:
 --- a/bsd/skywalk/core/skywalk.c
 +++ b/bsd/skywalk/core/skywalk.c
-@@ -29,6 +86,7 @@
+@@ -29,6 +29,7 @@
  #include <skywalk/os_skywalk_private.h>
  #include <pexpert/pexpert.h>    /* for PE_parse_boot_argn */
  #include <sys/codesign.h>       /* for csproc_get_platform_binary */
@@ -189,7 +189,7 @@
  #include <sys/signalvar.h>      /* for psignal_with_reason */
  #include <sys/reason.h>
  #include <sys/kern_memorystatus.h>
-@@ -531,6 +589,14 @@
+@@ -531,6 +532,14 @@
  #pragma unused(p)
  	int ret = EPERM;
  
