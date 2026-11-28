@@ -72,6 +72,111 @@ inline bool picasso_qrtr_lookup(const PicassoQrtr *q, uint32_t service, uint32_t
         }
     return false;
 }
+
+// ---- Read-only 0x45 WLFW discovery candidate: QMI DATA TLV state machine ----
+// This parser NEVER writes: no MMIO, no QMI bind/lost, no config injection. It
+// only reads the peer-derived services[] table and a supplied QMI DATA payload,
+// and REPORTS a candidate for the WLFW four-dimensional guard. 0x45 / instance /
+// node / port are SECOND-HAND (see PicassoQrtrWlfwService above): matched against,
+// never injected. Unresolved or malformed always lands in an explicit state with
+// zeroed identity -- never a fabricated value.
+enum PicassoQrtrWlfwDiscoveryState : uint32_t {
+    PicassoQrtrWlfwIdle        = 0, // initial, nothing observed
+    PicassoQrtrWlfwNewServer   = 1, // 0x45 NEW_SERVER with nonzero node/port
+    PicassoQrtrWlfwQmiParsed   = 2, // QMI HELLO/RESPONSE header + TLVs parsed
+    PicassoQrtrWlfwResolved    = 3, // candidate identity available
+    PicassoQrtrWlfwUnresolved  = 4, // no 0x45 or zero node/port -> no identity
+    PicassoQrtrWlfwMalformed   = 5, // truncated / TLV overrun / TLV count overflow
+};
+enum PicassoQrtrWlfwIdentitySource : uint32_t {
+    PicassoQrtrWlfwSourceNone  = 0, // unresolved: no identity fabricated
+    PicassoQrtrWlfwSourcePeer  = 1, // verbatim from peer NEW_SERVER announcement
+};
+enum { PicassoQrtrWlfwTlvMax = 8 };
+struct PicassoQrtrWlfwDiscovery {
+    uint32_t state;       // PicassoQrtrWlfwDiscoveryState
+    uint32_t source;      // PicassoQrtrWlfwIdentitySource
+    uint32_t msgId;       // QMI header message id [3..4], recorded not interpreted
+    uint32_t transaction; // QMI header transaction [1..2]
+    uint32_t service, instance, node, port; // candidate; zero when unresolved
+    uint32_t tlvCount;
+    bool wlfw45Seen;      // a used 0x45 announcement existed in services[]
+    bool resolved;
+    bool malformed, truncated;
+};
+// Read-only FSM over the peer announcement table plus one QMI DATA payload.
+// Returns 0 when a candidate is resolved; -2 unresolved (no 0x45 or zero
+// node/port); -5 malformed/truncated QMI; -22 bad arguments. The output is a
+// CANDIDATE only -- the caller decides whether to adopt it into any config.
+inline int picasso_qrtr_wlfw_discovery(const PicassoQrtr *q, const uint8_t *qmi,
+                                        uint32_t size, PicassoQrtrWlfwDiscovery *out) {
+    if (!out) return -22;
+    *out = PicassoQrtrWlfwDiscovery{};
+    out->state = PicassoQrtrWlfwIdle;
+    if (!qmi || !size) {
+        out->malformed = out->truncated = true;
+        out->state = PicassoQrtrWlfwMalformed;
+        return -5;
+    }
+    // Step 1: peer NEW_SERVER announcement, read-only and verbatim.
+    uint32_t inst = 0, node = 0, port = 0; bool seen = false;
+    if (q) for (const auto &s : q->services) {
+        if (s.used && s.service == PicassoQrtrWlfwService) {
+            out->wlfw45Seen = true;
+            if (!seen && s.node && s.port) {
+                seen = true; inst = s.instance; node = s.node; port = s.port;
+            }
+        }
+    }
+    if (!seen) { out->state = PicassoQrtrWlfwUnresolved; return -2; }
+    out->state = PicassoQrtrWlfwNewServer;
+    // Step 2: QMI wire header + TLVs, bounds-safe (mirrors PicassoQmi.h receive).
+    if (size < 7 || picasso_qmi_u16(qmi + 5) != size - 7) {
+        out->malformed = out->truncated = true;
+        out->state = PicassoQrtrWlfwMalformed;
+        return -5;
+    }
+    out->transaction = picasso_qmi_u16(qmi + 1);
+    out->msgId = picasso_qmi_u16(qmi + 3);
+    for (uint32_t at = 7; at < size;) {
+        if (size - at < 3) { // truncated TLV header
+            out->malformed = out->truncated = true;
+            out->state = PicassoQrtrWlfwMalformed;
+            return -5;
+        }
+        const uint32_t len = picasso_qmi_u16(qmi + at + 1); at += 3;
+        if (len > size - at) { // TLV value overruns the buffer
+            out->malformed = out->truncated = true;
+            out->state = PicassoQrtrWlfwMalformed;
+            return -5;
+        }
+        at += len;
+        if (++out->tlvCount > PicassoQrtrWlfwTlvMax) {
+            out->malformed = true;
+            out->state = PicassoQrtrWlfwMalformed;
+            return -5;
+        }
+    }
+    out->state = PicassoQrtrWlfwQmiParsed;
+    // Step 3: cross-check with the existing read-only lookup. Identity remains
+    // a candidate; whether to adopt it is the caller's on-device decision.
+    uint32_t checkNode = 0, checkPort = 0;
+    if (!q || !picasso_qrtr_lookup(q, PicassoQrtrWlfwService, inst, &checkNode, &checkPort) ||
+        checkNode != node || checkPort != port) {
+        out->state = PicassoQrtrWlfwUnresolved;
+        out->source = PicassoQrtrWlfwSourceNone;
+        out->service = out->instance = out->node = out->port = 0;
+        return -2;
+    }
+    // Identity is committed ONLY after the four-dimensional cross-check passes;
+    // every earlier failure path keeps the zero-init from the function entry.
+    out->service = PicassoQrtrWlfwService;
+    out->instance = inst; out->node = node; out->port = port;
+    out->source = PicassoQrtrWlfwSourcePeer;
+    out->resolved = true;
+    out->state = PicassoQrtrWlfwResolved;
+    return 0;
+}
 // -11 retains the complete GLINK receive buffer for retry, without consuming
 // a packet twice. RESUME_TX acknowledges transport receipt, never QMI success.
 inline int picasso_qrtr_receive(PicassoQrtr *q, const uint8_t *p, uint32_t n) {
