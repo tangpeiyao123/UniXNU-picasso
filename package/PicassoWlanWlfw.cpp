@@ -2,20 +2,30 @@
 // Picasso WLFW over QMI -- offline injected transport skeleton (see header contract).
 #include "PicassoWlanWlfw.h"
 
-// Request / indication values are the step1 WLFW enums (WlanFirmware.h:157-169).
-// They are protocol message NUMBERS from the reconstructed stock sequence, NOT
-// QMI service identifiers; using them does not fabricate a Picasso service id.
+// LEGACY step1 reconstruction (WlanFirmware.h:157-169): message NUMBERS from
+// stock kernel strings, "evidence not a captured trace". RETAINED ONLY for
+// legacy host references. They are NOT QMI message ids and NOT what execute()
+// drives: the authoritative sequence is picasso_wlfw_sequence[] in the header.
 enum {
     W_REQ_CAPABILITY = 1, W_REQ_CONFIG = 2, W_REQ_IND_REGISTER = 3,
     W_REQ_INI = 4, W_REQ_MSA_MEM_INFO = 5, W_REQ_MODE = 7,
 };
 enum { W_IND_FW_READY = 1, W_IND_MSA_READY = 2 };
 
-// Stable phase labels for diagnostics. Never imply hardware was touched.
-static const char *PH_INIT = "init", *PH_DISCOVER = "discover", *PH_CAP = "capability",
-                  *PH_CONFIG = "config", *PH_INDREG = "ind-register", *PH_INI = "ini",
-                  *PH_FWREADY = "fw-ready", *PH_MSA = "msa-info", *PH_MSAREADY = "msa-ready",
-                  *PH_MODE = "mode-on", *PH_DONE = "done";
+// Stable phase labels for the canonical 11-step sequence. Never imply hardware.
+static const char *PH_INIT = "init", *PH_DISCOVER = "discover",
+                  *PH_INDREG = "ind-register", *PH_HOSTCAP = "host-cap",
+                  *PH_MSA = "msa-info", *PH_SCM = "scm-assign",
+                  *PH_MSAREADY = "msa-ready", *PH_CAP = "cap",
+                  *PH_FWREADY = "fw-ready", *PH_BDF = "bdf-download",
+                  *PH_CAL = "cal-report", *PH_CFG = "wlan-cfg",
+                  *PH_MODE = "wlan-mode", *PH_DONE = "done";
+
+// Canonical step indices -- MUST match picasso_wlfw_sequence[] order in the header.
+enum {
+    CI_INDREG = 0, CI_HOSTCAP, CI_MSAINFO, CI_SCM, CI_MSAREADY, CI_CAP,
+    CI_FWREADY, CI_BDF, CI_CAL, CI_WLANCFG, CI_WLANMODE
+};
 
 void picasso_wlan_wlfw_default_config(PicassoWlanWlfwConfig *cfg) {
     if (!cfg) return;
@@ -96,7 +106,7 @@ int picasso_wlan_wlfw_execute(const struct PicassoWlanWlfwIo *io,
     ++state->discoveryPolls;
     if (!svc.found) return fail(state, PH_DISCOVER, 0, -60, false);
     // Four-dimensional identity match: service/instance/node/port. This is the
-    // modem-subsystem GLINK/QMI binding; do NOT reuse ADSP servreg 0x42/0x4a01.
+    // modem-subsystem GLINK/QMI binding; do NOT reuse any DSP servreg special-case.
     if (svc.service != cfg->service || svc.instance != cfg->instance ||
         svc.node != cfg->node || svc.port != cfg->port)
         return fail(state, PH_DISCOVER, 0, -5, false);
@@ -115,16 +125,19 @@ int picasso_wlan_wlfw_execute(const struct PicassoWlanWlfwIo *io,
         if (!pres.wlanFw) return fail(state, PH_DISCOVER, 0, -5, false);
     }
 
-    // load_image boundary (step1 LOAD). In this skeleton the harness stands in
-    // for the PIL/signing path; no image bytes are embedded.
+    // load_image boundary (real-image loader). In this skeleton the harness
+    // stands in for the PIL/signing path; no image bytes are embedded and there
+    // is NO QMI firmware-download message (image is out of WLFW scope).
     const int lrc = io->load_image(io->context);
-    if (lrc) return fail(state, PH_INIT, 1, lrc, false);
+    if (lrc) return fail(state, PH_INIT, 0, lrc, false);
 
     unsigned txn = 0;
     uint8_t buf[128];
     bool stale = false;
 
-    // send one request with bounded retransmit; kick after each send.
+    // Send one request with bounded retransmit; kick after each send. "req" is
+    // now a real QMI message id from picasso_wlfw_sequence[] in the header,
+    // never a reconstructed step1 number.
     auto send = [&](const char *phase, unsigned step, unsigned req,
                     uint64_t a0, uint64_t a1) -> int {
         state->phase = phase; state->step = step;
@@ -142,7 +155,8 @@ int picasso_wlan_wlfw_execute(const struct PicassoWlanWlfwIo *io,
         return fail(state, phase, step, -60, false); // retransmit exhausted
     };
 
-    // wait for one indication, with bounded TLV inspection.
+    // Wait for one indication, with bounded TLV inspection. "ind" is the real
+    // QMI message id of the expected indication (here FW_READY = 0x21).
     auto wait = [&](const char *phase, unsigned step, unsigned ind) -> int {
         state->phase = phase; state->step = step;
         size_t out = 0;
@@ -158,28 +172,63 @@ int picasso_wlan_wlfw_execute(const struct PicassoWlanWlfwIo *io,
         return 0;
     };
 
-    // Strict step1 order: CAPABILITY -> CONFIG -> IND_REGISTER -> INI ->
-    // FW_READY -> MSA_MEM_INFO -> MSA_READY -> MODE_ON -> DONE.
-    // request 6 (WLAN_WLFW_MSA_READY) is an enum item, NOT a handshake request.
-    if (send(PH_CAP, 2, W_REQ_CAPABILITY, 0, 0)) return state->error;
-    if (send(PH_CONFIG, 3, W_REQ_CONFIG, 0, 0)) return state->error;
-    if (send(PH_INDREG, 4, W_REQ_IND_REGISTER, 0, 0)) return state->error;
-    if (send(PH_INI, 5, W_REQ_INI, 0, 0)) return state->error;
-    if (wait(PH_FWREADY, 6, W_IND_FW_READY)) return state->error;
-    state->ready = true;
+    // Canonical NoCb step: no QMI wire message, but a real local action. A null
+    // callback is NOT silently skipped: fail closed with an explicit missing-step
+    // record so no caller can mistake "no transport" for "step completed".
+    auto nocb = [&](const char *phase, unsigned step, unsigned canonIdx,
+                    int (*cb)(void *)) -> int {
+        state->phase = phase; state->step = step;
+        if (!cb) {
+            state->nocbMissingStep = canonIdx + 1; // 1-based canonical index
+            return fail(state, phase, step, -2, false); // -2 = NOTSUP: no boundary
+        }
+        const int rc = cb(io->context);
+        if (rc) return fail(state, phase, step, rc, rc < 0 && rc != -5);
+        ++state->nocbDone;
+        return 0;
+    };
 
-    // MSA/SMMU mapping PLAN: page arithmetic is validated in the host skeleton;
-    // no SMR/S2CR write occurs (that is a separate on-device action).
+    // Canonical one-hand order, read from the header table (single source of
+    // truth). Steps 4/8/9 have no QMI message id; their msgId slot reads 0 and
+    // they go through nocb() instead of send()/wait().
+    //   1 ind-register 0x20 | 2 host-cap 0x34 | 3 msa-info 0x2d
+    //   4 scm-assign  NoCb   | 5 msa-ready 0x2e | 6 cap 0x24
+    //   7 fw-ready   0x21 Ind| 8 bdf-download NoCb | 9 cal-report NoCb
+    //  10 wlan-cfg   0x23    | 11 wlan-mode 0x22
+    if (send(PH_INDREG, 1, picasso_wlfw_sequence[CI_INDREG].msgId, 0, 0))
+        return state->error;
+    if (send(PH_HOSTCAP, 2, picasso_wlfw_sequence[CI_HOSTCAP].msgId, 0, 0))
+        return state->error;
+
+    // msa-info (step 3): validate page arithmetic as a PLAN before sending the
+    // mapped address/size. No SMR/S2CR write occurs on the offline skeleton.
     uint64_t pages = 0;
     const int prc = picasso_wlan_wlfw_msa_pages(cfg->msaBase, cfg->msaSize, &pages);
-    if (prc) return fail(state, PH_MSA, 7, prc, false);
-    if (send(PH_MSA, 7, W_REQ_MSA_MEM_INFO, cfg->msaBase, cfg->msaSize)) return state->error;
-    if (wait(PH_MSAREADY, 8, W_IND_MSA_READY)) return state->error;
+    if (prc) return fail(state, PH_MSA, 3, prc, false);
+    (void)pages;
+    if (send(PH_MSA, 3, picasso_wlfw_sequence[CI_MSAINFO].msgId,
+             cfg->msaBase, cfg->msaSize)) return state->error;
+
+    if (nocb(PH_SCM, 4, CI_SCM, io->scm_assign_mem)) return state->error;
+    if (send(PH_MSAREADY, 5, picasso_wlfw_sequence[CI_MSAREADY].msgId, 0, 0))
+        return state->error;
     state->msaReady = true;
 
-    if (send(PH_MODE, 9, W_REQ_MODE, 1, 0)) return state->error;
+    if (send(PH_CAP, 6, picasso_wlfw_sequence[CI_CAP].msgId, 0, 0))
+        return state->error;
+    if (wait(PH_FWREADY, 7, picasso_wlfw_sequence[CI_FWREADY].msgId))
+        return state->error;
+    state->ready = true;
+
+    if (nocb(PH_BDF, 8, CI_BDF, io->bdf_download)) return state->error;
+    if (nocb(PH_CAL, 9, CI_CAL, io->cal_report)) return state->error;
+
+    if (send(PH_CFG, 10, picasso_wlfw_sequence[CI_WLANCFG].msgId, 0, 0))
+        return state->error;
+    if (send(PH_MODE, 11, picasso_wlfw_sequence[CI_WLANMODE].msgId, 1, 0))
+        return state->error;
     state->configApplied = true;
     state->phase = PH_DONE;
-    state->step = 10;
+    state->step = 11;
     return 0;
 }
