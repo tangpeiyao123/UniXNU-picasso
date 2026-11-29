@@ -81,11 +81,17 @@ def main():
     bt_identity_patch = (PATCHES / 'picasso-bluetooth-identity-xnu.patch').read_text(encoding='utf-8')
     check('bt_identity_patch_23', 'count != 23' in bt_identity_patch and
           'count == 23 && i >= 14' in bt_identity_patch and 'native_gpu_addon_files != 23' in bt_identity_patch)
+    # Scheme C: runtime patch stays at the known-green 054f0d8 baseline (count 22,
+    # no q2hello); the identity patch carries ALL count-23 semantics including
+    # the q2hello allow-entry via a new hunk whose old side is the runtime output.
     bt_runtime_patch = (PATCHES / 'picasso-bluetooth-runtime-xnu.patch').read_text(encoding='utf-8')
-    check('bt_runtime_patch_23', 'count == 23 && index >= 13' in bt_runtime_patch and
-          'count == 23 && index == 22' in bt_runtime_patch and
-          '"q2hello") && mode == 0755U' in bt_runtime_patch and
-          'native_gpu_addon_files!=23' in bt_runtime_patch)
+    check('bt_runtime_patch_at_baseline',
+          'q2hello' not in bt_runtime_patch and 'count == 23' not in bt_runtime_patch and
+          '@@ -7693,9 +7693,18 @@' in bt_runtime_patch)
+    check('bt_identity_patch_q2hello',
+          'count == 23 && index >= 13' in bt_identity_patch and
+          'count == 23 && index == 22' in bt_identity_patch and
+          '"q2hello") && mode == 0755U' in bt_identity_patch)
     host = (SCRIPTS / 'tests' / 'picasso-bluetooth-identity-host.c').read_text(encoding='utf-8')
     check('bt_host_test_23', 'count=23,index=14' in host and 'files=23' in host)
 
