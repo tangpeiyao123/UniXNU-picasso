@@ -116,30 +116,22 @@ struct PicassoWlanWlfwState {
 };
 
 // ---- First-hand WLFW QMI message ids + canonical sequence ----
-// Source: ath10k-ct qmi_wlfw_v01.h:10-11 and qmi.c (one-hand WCN3990/ath10k),
-// cross-checked by the Trogdor WCN3990 plan. These are QMI message ids, NOT the
-// legacy step1 W_REQ_* enum numbers. BRINGUP_STATE.md §9.10 and
-// wifi-qmi-wlfw-research.md record the one-hand order; the table below is now
-// the single source of truth. picasso_wlan_wlfw_execute() drives THIS table over
-// the injected Io. No message id here is fabricated as a service id and no QMI
-// packet goes to hardware: identification still requires on-device discovery.
-enum PicassoWlfwMsgId : uint32_t {
-    PicassoWlfwMsgIndRegister = 0x20, // QMI_WLFW_IND_REGISTER_REQ
-    PicassoWlfwMsgFwReadyInd  = 0x21, // indication (not a request)
-    PicassoWlfwMsgWlanMode    = 0x22,
-    PicassoWlfwMsgWlanCfg     = 0x23,
-    PicassoWlfwMsgCap         = 0x24,
-    PicassoWlfwMsgBdfDownload = 0x25,
-    PicassoWlfwMsgCalReport   = 0x26,
-    PicassoWlfwMsgMsaInfo     = 0x2d,
-    PicassoWlfwMsgMsaReady    = 0x2e,
-    PicassoWlfwMsgHostCap     = 0x34,
-};
+// The msg id enum is GENERATED, never hand-written: scripts/gen-wlfw-expected.py
+// exports each value from the pinned blueprint
+// (greearb/ath10k-ct@fcbdb70debc261f9df6734bbb76d81cdc88e0e26:qmi_wlfw_v01.h)
+// into PicassoWlfwMsgIds.generated.h, which carries a repo@sha:path:line comment
+// on every entry. These are QMI message ids, NOT the legacy step1 W_REQ_* enum
+// numbers. BRINGUP_STATE.md §9.10 and wifi-qmi-wlfw-research.md record the
+// one-hand order; the table below is the single source of truth for execute().
+// No message id here is fabricated as a service id and no QMI packet goes to
+// hardware: identification still requires on-device discovery.
+#include "PicassoWlfwMsgIds.generated.h"
 
-// QMI_WLFW_IND_REGISTER_REQ (0x20) -- field slots with one-hand semantics:
+// QMI_WLFW_IND_REGISTER_REQ (generated PicassoWlfwMsgIndRegister) -- field
+// slots with one-hand semantics:
 //   client_id         : QMI client identifier for this service binding
-//   fw_ready_enable   : enable the FW_READY indication   (0x21)
-//   msa_ready_enable  : enable the MSA_READY indication  (0x2e)
+//   fw_ready_enable   : enable the FW_READY indication (generated FwReadyInd)
+//   msa_ready_enable  : enable the MSA_READY indication (generated MsaReady)
 // The concrete on-wire TLV type numbers for these fields are NOT in any local
 // first-hand source, so NO numeric value is guessed here. The offline skeleton
 // passes only injected placeholders and MUST NOT invent enable-bit semantics;
@@ -157,7 +149,8 @@ enum PicassoWlfwSeqKind : uint32_t {
     PicassoWlfwSeqPlan    = 3, // pure page arithmetic, no QMI wire
 };
 struct PicassoWlfwSeqStep { const char *phase; uint32_t msgId; uint32_t kind; };
-// Canonical one-hand order and the single source of truth for execute().
+// Canonical one-hand order and the single source of truth for execute(). Every
+// msg id below is a generated PicassoWlfwMsgId value (same numbers, new source).
 // Three steps carry no QMI message id (SCM assign_mem, BDF_DOWNLOAD, CAL_REPORT);
 // they are NOT silent skips -- each now has a dedicated local-action callback in
 // PicassoWlanWlfwIo, and execute() fails closed if that callback is absent.

@@ -15,10 +15,23 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
+# Pinned protocol blueprint (SOURCE-PIN.md). Its msg ids are the ONLY accepted
+# expected values; every one is re-grepped live here, fail-closed on drift.
+BLUEPRINT = Path('D:/k30i-backup/bluesprint/ath10k-ct/qmi_wlfw_v01.h')
+PIN_COMMIT = 'fcbdb70debc261f9df6734bbb76d81cdc88e0e26'
+GENERATED = ROOT / 'package/PicassoWlfwMsgIds.generated.h'
+BLUEPRINT_MACROS = [
+    'QMI_WLFW_IND_REGISTER_REQ_V01', 'QMI_WLFW_FW_READY_IND_V01',
+    'QMI_WLFW_WLAN_MODE_REQ_V01', 'QMI_WLFW_WLAN_CFG_REQ_V01',
+    'QMI_WLFW_CAP_REQ_V01', 'QMI_WLFW_BDF_DOWNLOAD_REQ_V01',
+    'QMI_WLFW_CAL_REPORT_REQ_V01', 'QMI_WLFW_MSA_INFO_REQ_V01',
+    'QMI_WLFW_MSA_READY_REQ_V01', 'QMI_WLFW_HOST_CAP_REQ_V01',
+]
 
 MODES = [
     'normal', 'discovery-no-answer', 'discovery-timeout', 'wrong-service',
@@ -34,6 +47,83 @@ def check(cond, msg):
     # Explicit raise (not assert) so python -O cannot disable the guard.
     if not cond:
         raise SystemExit('CHECK failed: ' + msg)
+
+
+def read_generated():
+    check(GENERATED.is_file(), 'generated msg id header missing: ' + str(GENERATED))
+    text = GENERATED.read_text(encoding='utf8')
+    m = re.search(r'^// commit = ([0-9a-f]{40})$', text, re.M)
+    check(m is not None and m.group(1) == PIN_COMMIT,
+          'generated.h commit is missing or not the pinned blueprint commit')
+    m = re.search(r'^// sha256\(qmi_wlfw_v01\.h\) = ([0-9a-f]{64})$', text, re.M)
+    check(m is not None, 'generated.h missing blueprint sha256')
+    digest = m.group(1)
+
+    table = {}
+    for m in re.finditer(
+            r'^\s*\{"([A-Z0-9_]+)",\s*(0x[0-9A-Fa-f]+)u,\s*(\d+),\s*"([^"]+)"\},$',
+            text, re.M):
+        macro, value, line, provenance = m.group(1), m.group(2), m.group(3), m.group(4)
+        check(macro not in table, 'duplicate generated entry: ' + macro)
+        table[macro] = (int(value, 16), int(line), provenance)
+    check(set(table) == set(BLUEPRINT_MACROS),
+          'generated.h entries do not match the 10 blueprint macros: ' +
+          repr(sorted(set(BLUEPRINT_MACROS) ^ set(table))))
+
+    # The exported enum and the provenance table must agree value-for-value.
+    enums = {}
+    for m in re.finditer(
+            r'^\s*(PicassoWlfwMsg\w+)\s*=\s*(0x[0-9A-Fa-f]+)u,\s*//\s*([A-Z0-9_]+)\s+@\s+',
+            text, re.M):
+        enums[m.group(3)] = int(m.group(2), 16)
+    check(set(enums) == set(BLUEPRINT_MACROS), 'generated enum does not cover all 10 macros')
+    for macro in BLUEPRINT_MACROS:
+        check(enums[macro] == table[macro][0],
+              'generated enum/table disagree for ' + macro)
+    return digest, table
+
+
+def read_blueprint():
+    # Fail closed if the pinned blueprint is missing -- never fall back to a
+    # remembered value or to the generated header itself.
+    check(BLUEPRINT.is_file(), 'pinned blueprint not found: ' + str(BLUEPRINT))
+    text = BLUEPRINT.read_text(encoding='utf8')
+    digest = hashlib.sha256(BLUEPRINT.read_bytes()).hexdigest()
+    live = {}
+    for m in re.finditer(
+            r'^[ \t]*#define[ \t]+(QMI_WLFW_[A-Z0-9_]+)[ \t]+(0x[0-9A-Fa-f]+)[ \t]*$',
+            text, re.M):
+        macro = m.group(1)
+        if macro not in BLUEPRINT_MACROS:
+            continue
+        line = text.count('\n', 0, m.start()) + 1
+        check(macro not in live, 'duplicate live blueprint macro: ' + macro)
+        live[macro] = (int(m.group(2), 16), line)
+    check(set(live) == set(BLUEPRINT_MACROS),
+          'live blueprint missing macros: ' +
+          repr(sorted(set(BLUEPRINT_MACROS) ^ set(live))))
+    return digest, live
+
+
+def assert_blueprint_pins():
+    gen_digest, table = read_generated()
+    live_digest, live = read_blueprint()
+    check(gen_digest == live_digest,
+          'blueprint sha256 drift: generated=%s live=%s' % (gen_digest, live_digest))
+    for macro in BLUEPRINT_MACROS:
+        gval, gline, provenance = table[macro]
+        lval, lline = live[macro]
+        check(gval == lval,
+              'MSG ID DRIFT %s: generated=0x%04X live-blueprint=0x%04X' %
+              (macro, gval, lval))
+        check(gline == lline,
+              'PROVENANCE LINE DRIFT %s: generated=:%d live=:%d' %
+              (macro, gline, lline))
+        check(provenance == 'greearb/ath10k-ct@fcbdb70d:qmi_wlfw_v01.h:%d' % lline,
+              'provenance string mismatch for ' + macro + ': ' + provenance)
+    values = [table[m][0] for m in BLUEPRINT_MACROS]
+    check(len(set(values)) == len(values), 'generated msg ids are not pairwise distinct')
+    print('PASS blueprint pin: 10/10 msg ids + lines + sha256 match live grep')
 
 
 def main():
@@ -83,6 +173,11 @@ def main():
     check('cfg->provisional || unresolved' in impl, 'missing fabrication guard')
     check('hardwareTouched = false' in impl, 'missing hardwareTouched=false invariant')
 
+    # 1b) Fail-closed blueprint comparison: re-grep the pinned header and demand
+    # that every generated msg id, its source line and the pin sha256 still match.
+    # A hand-edited generated.h or a moved blueprint makes this script exit non-zero.
+    assert_blueprint_pins()
+
     # 2) Compile + run the real skeleton across every mode.
     exe = out / ('wlfw-host' + ext)
     run('wlfw-compile', cxx + ['-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
@@ -93,6 +188,7 @@ def main():
         run('wlfw-' + mode, [str(exe), mode])
 
     inputs = [ROOT / 'package/PicassoWlanWlfw.h', ROOT / 'package/PicassoWlanWlfw.cpp',
+              GENERATED, ROOT / 'scripts/gen-wlfw-expected.py',
               ROOT / 'scripts/tests/picasso-wlan-wlfw-host.cpp', Path(__file__)]
     (out / 'results.json').write_text(json.dumps(dict(
         passed=True, skipped=False, hardware_tested=False, kernel_sdk_compiled=False,
