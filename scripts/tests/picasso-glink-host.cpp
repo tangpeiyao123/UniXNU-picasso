@@ -54,7 +54,10 @@ static void controlContinuationTests();
 static void captureIntentTests();
 static void captureFastTests();
 static void mpssTopologyTests();
-int main(){
+static void caseMpssOnline();
+int main(int argc, char **argv){
+    // Isolated phase-2a case; "all" (or no argument) runs the whole suite.
+    if (argc > 1 && !strcmp(argv[1], "mpss-online")) { caseMpssOnline(); return 0; }
     PicassoGlink s={};PicassoSmemAudit audit={};bool kick;
     setup();held=false;assert(picasso_glink_prepare(&io,&s,&audit)==-16 && !writes);
     setup();assert(!picasso_glink_prepare(&io,&s,&audit));unsigned maxWrites=writes,maxReads=reads;
@@ -139,7 +142,7 @@ int main(){
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==8);
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==16);
     assert(picasso_glink_service(&io,&s,&kick)==-71 && s.commands==16);
-    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();
+    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();caseMpssOnline();
     printf("PASS GLINK fresh allocation, %u write/%u read failures, version/ACK, late peer, wrap, variable RX, pressure, incomplete OPEN, malformed cursor and deadline\n",maxWrites,maxReads);
 }
 // Synthetic remote encodes wire bytes independently of the implementation.
@@ -2091,4 +2094,65 @@ static void mpssTopologyTests(){
     assert(!strstr(dumpBuf,"service=99"));
     assert(picasso_mpss_qrtr_online_dump(nullptr,dumpSink,nullptr)==-22);
     puts("PASS MPSS topology defaults, adopt-not-allocate, rx=611 and MPSS-instance QRTR dump");
+}
+// ---- phase 2a: purely offline MPSS online-chain closure on the shared pump --
+// Reuses picasso_glink_service() (NO new worker state machine). The only MPSS
+// state is this persistent PicassoGlink instance and its embedded s.qrtr.
+// The synthetic peer is a modem at QRTR node 2 with a (0,1) GLINK edge.
+__attribute__((noinline)) static void caseMpssOnline(){
+    setupMpssItems(); // (0,1) partition with firmware-published 478/480/611
+    PicassoGlink m={}; PicassoSmemAudit ma={}; bool kick=false;
+    assert(!picasso_glink_prepare(&io,&m,&ma,kPicassoGlinkMpssTopology));
+    assert(!strcmp(ma.phase,"adopted"));       // adopt path, not allocator
+    assert(m.topo.remotePid==1 && m.topo.rxId==611 && m.rx.size==4096);
+    assert(writes==0 && lockCalls==0);         // no SMEM write, no TCSR mutex
+    const unsigned rx=m.rx.offset;
+    // Peer VERSION request + ACK; one pump must reach transport ready.
+    message(m,rx,0,1,0); message(m,rx,1,1,0);
+    assert(!picasso_glink_service(&io,&m,&kick,true)); assert(m.ready && m.sent); drain(m);
+    // APR channel0 OPEN (always prepared), then peer OPEN + OPEN_ACK.
+    assert(!picasso_glink_service(&io,&m,&kick,true)); assert(m.channel[0].openSent); drain(m);
+    openPeer(m,rx,7,"apr_audio_svc",4); message(m,rx,4,1,0);
+    for(unsigned n=0;n<4 && !m.channel[0].up;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.channel[0].up);
+    // IPCRTR channel: peer OPEN on cid2, our OPEN, peer OPEN_ACK, our ACK.
+    openPeer(m,rx,2,"IPCRTR");
+    for(unsigned n=0;n<4 && !m.channel[1].openSent;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.channel[1].local==2 && m.channel[1].openSent);
+    message(m,rx,4,2,0);
+    for(unsigned n=0;n<4 && !m.channel[1].up;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.channel[1].up && m.channel[1].remote==2);
+    // Peer grants one 2048-byte remote intent on IPCRTR so APPS can emit HELLO.
+    const uint32_t grant[]={0x20005,1,2048,0}; frame(m,rx,grant,16);
+    for(unsigned n=0;n<8 && !m.qrtr.helloSent;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.qrtr.helloSent && m.qrtrRemote[0].used);
+    for(unsigned n=0;n<8 && !m.qrtrLocal[0].id;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.qrtrLocal[0].id);
+    // Peer HELLO announces QRTR node 2 -> s.qrtr.peer must become 2.
+    uint32_t hello[]={1,2,2,0xfffffffe,0,20,1,0xfffffffe,2,0,0,0,0};
+    qrtrPacket(m,rx,m.qrtrLocal[0].id,hello,sizeof hello);
+    for(unsigned n=0;n<8 && !m.qrtr.helloReceived;++n){assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);}
+    assert(m.qrtr.helloReceived && m.qrtr.peer==2); // NOT the ADSP peer
+    message(m,rx,6,2,0); // RX_DONE frees the HELLO slot
+    // Peer NEW_SERVER (type=4) from node 2: service/instance/port are mock
+    // announced values; the criterion uses node=2, never 0x45 nor last=.
+    uint32_t announce[]={1,4,2,0xfffffffe,0,20,1,0xfffffffe,4,0x1234,1,2,0x2222};
+    qrtrPacket(m,rx,m.qrtrLocal[0].id,announce,sizeof announce);
+    unsigned servers=0;
+    for(unsigned n=0;n<8;++n){
+        assert(!picasso_glink_service(&io,&m,&kick,true));drain(m);
+        for(const auto &v:m.qrtr.services) if(v.used) ++servers;
+        if(servers) break;
+    }
+    assert(servers>0);
+    bool node2=false;
+    for(const auto &v:m.qrtr.services) if(v.used && v.node==2) node2=true;
+    assert(node2);
+    // Dump the MPSS instance via the phase-1 function; capture literal lines.
+    dumpBuf[0]=0; dumpLines=0;
+    int lines=picasso_mpss_qrtr_online_dump(&m.qrtr,dumpSink,nullptr);
+    assert(lines==int(1+servers) && dumpLines==unsigned(lines));
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr-online peer=2 services="));
+    assert(strstr(dumpBuf,"node=2 port=2222"));
+    printf("PASS MPSS online chain peer=2/node=2 via shared pump; dump:\n%s",dumpBuf);
 }
