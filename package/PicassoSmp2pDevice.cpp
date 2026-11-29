@@ -25,6 +25,35 @@ extern "C" int picasso_rpmh_adsp_plan(void) __attribute__((weak_import));
 namespace {
 struct SmemDevice { uintptr_t ram, mutex, ipcc; bool held; };
 static unsigned allocatorGate, started;
+// §9.75 MPSS QRTR online observation. File-level lifetime == whole boot; the
+// stage1 AdapterCtx is IOMalloc'd and dies on return, so it is never used here.
+static PicassoGlink gMpssGlink={};
+static unsigned mpssPumpTicks=0;
+static bool mpssAdopted=false, mpssPumpStopped=false;
+static constexpr unsigned kMpssPumpLimit=250;          // 20 ms ticks => ~5 s
+static constexpr uint32_t kMpssGlinkKick=0x00020000U;  // client 2 / signal 0
+// The CI body-extract strips #include <...>, so declare vsnprintf locally to
+// keep the freestanding ARM64 compile clean under -Werror (implicit decl).
+// Signature must match <stdio.h> (size_t + restrict) so the host harness,
+// which includes stdio.h before this body, sees a compatible redeclaration.
+extern "C" int vsnprintf(char * __restrict__, size_t, const char * __restrict__, __builtin_va_list);
+bool mpssNode2(const PicassoQrtr *q) {
+    for (const auto &v : q->services) if (v.used && v.node == 2) return true;
+    return false;
+}
+unsigned mpssServiceCount(const PicassoQrtr *q) {
+    unsigned n=0; for (const auto &v : q->services) if (v.used) ++n; return n;
+}
+// Variadic sink: the dump function hands us a printf-style fmt; render it and
+// forward as one IOLog line. No BootEvents context change, no cross-file extern.
+void mpssQrtrIologSink(void *, const char *fmt, ...) {
+    char text[256];
+    __builtin_va_list ap;
+    __builtin_va_start(ap, fmt);
+    int n = vsnprintf(text, sizeof text, fmt, ap);
+    __builtin_va_end(ap);
+    if (n > 0) IOLog("%s", text);
+}
 void smemBarrier(void *) {
 #if defined(__aarch64__)
     __asm__ volatile("dsb sy" ::: "memory");
@@ -60,6 +89,13 @@ void glinkKick(SmemDevice *d) {
     // lito: LPASS client 3, GLINK signal 0; SMP2P uses signal 2.
     smemBarrier(d);
     *reinterpret_cast<volatile uint32_t *>(d->ipcc + 0x0c) = 3U << 16;
+    smemBarrier(d);
+}
+void mpssGlinkKick(SmemDevice *d) {
+    // MPSS GLINK client 2 / signal 0. The high-half client field (2 vs ADSP's
+    // 3) keeps the two kicks distinct on the shared IPCC SEND_ID register.
+    smemBarrier(d);
+    *reinterpret_cast<volatile uint32_t *>(d->ipcc + 0x0c) = kMpssGlinkKick;
     smemBarrier(d);
 }
 IOMemoryMap *smemMap(uint64_t base, uint64_t bytes) {
@@ -597,6 +633,47 @@ void bootService(void *context) {
             }
         }
     }
+    // ---- §9.75 MPSS QRTR online observation: LATE-STAGE ONLY, boot-arg gated.
+    // This hook is reached solely from picasso_adsp_boot's 20 ms service loop
+    // after PAS AUTH + fresh ready; never from stage1 or preflight. When the
+    // boot-arg is absent the ADSP body above is byte-for-byte unchanged.
+    unsigned mpssOnline=0;
+    if (!mpssPumpStopped &&
+        PE_parse_boot_argn("sheng-wlan-mpss-online", &mpssOnline, sizeof mpssOnline) && mpssOnline==1) {
+        if (!mpssAdopted) {
+            PicassoSmemAudit adoptAudit={};
+            // First tick adopts the firmware-published (0,1) items exactly once.
+            // The 4-arg overload sets the MPSS topology and calls
+            // picasso_smem_prepare_glink_adopt() internally; it reuses this
+            // file's persistent io and never allocates or touches TCSR mutex.
+            int error=picasso_glink_prepare(b->io, &gMpssGlink, &adoptAudit,
+                                            kPicassoGlinkMpssTopology);
+            if (error) {
+                IOLog("PICASSO_WLAN mpss-online adopt error=%d fail-stop\n", error);
+                mpssPumpStopped=true; // fail-stop: no retry, no guessed value
+            } else {
+                mpssAdopted=true; mpssPumpTicks=0;
+                IOLog("PICASSO_WLAN mpss-online adopt ok desc=%x/%x tx=%x/%x rx=%x/%x pid=1\n",
+                      gMpssGlink.desc.offset,gMpssGlink.desc.size,
+                      gMpssGlink.tx.offset,gMpssGlink.tx.size,
+                      gMpssGlink.rx.offset,gMpssGlink.rx.size);
+            }
+        } else {
+            bool kick=false;
+            (void)picasso_glink_service(b->io, &gMpssGlink, &kick, true);
+            if (kick) mpssGlinkKick(b->device); // at most one kick per tick
+            ++mpssPumpTicks;
+            if (mpssNode2(&gMpssGlink.qrtr)) {
+                IOLog("PICASSO_WLAN mpss-online live services=%u ticks=%u node=2\n",
+                      mpssServiceCount(&gMpssGlink.qrtr), mpssPumpTicks);
+                mpssPumpStopped=true; // success: stop pumping, keep only dump
+            } else if (mpssPumpTicks >= kMpssPumpLimit) {
+                IOLog("PICASSO_WLAN mpss-online timeout services=%u ticks=%u node=2=0\n",
+                      mpssServiceCount(&gMpssGlink.qrtr), mpssPumpTicks);
+                mpssPumpStopped=true; // timeout: stop, no fallback
+            }
+        }
+    }
 }
 int bootSnapshot(void *context) {
     auto *b=static_cast<BootEvents *>(context);
@@ -616,6 +693,11 @@ int bootSnapshot(void *context) {
         q.helloSent,q.helloReceived,q.peer,q.received,q.malformed,q.ignored,q.overflow,q.data,q.resumes,q.count,q.error);
     for (const auto &v:q.services) if (v.used)
         IOLog("PICASSO_ADSP qrtr service=%x instance=%x node=%u port=%x\n",v.service,v.instance,v.node,v.port);
+    // ---- §9.75 MPSS QRTR online dump: same file, no extern, no BootEvents
+    // change. Verbatim peer services from the MPSS instance only; no 0x45 or
+    // last= criterion. Silent unless the boot-arg enabled the online chain.
+    if (mpssAdopted)
+        picasso_mpss_qrtr_online_dump(&gMpssGlink.qrtr, mpssQrtrIologSink, nullptr);
     IOLog("PICASSO_ADSP qmi snapshot bound=%u lost=%u received=%u malformed=%u ignored=%u\n",
         q.qmi.bound,q.qmi.lost,q.qmi.received,q.qmi.malformed,q.qmi.ignored);
     if(q.qmi.bound || q.qmi.lost) for(unsigned n=0;n<PicassoQmiDomains;++n) {

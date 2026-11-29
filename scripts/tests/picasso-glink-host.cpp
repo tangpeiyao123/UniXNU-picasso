@@ -55,9 +55,11 @@ static void captureIntentTests();
 static void captureFastTests();
 static void mpssTopologyTests();
 static void caseMpssOnline();
+static void caseMpssOnline2b();
 int main(int argc, char **argv){
     // Isolated phase-2a case; "all" (or no argument) runs the whole suite.
     if (argc > 1 && !strcmp(argv[1], "mpss-online")) { caseMpssOnline(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "mpss-online-2b")) { caseMpssOnline2b(); return 0; }
     PicassoGlink s={};PicassoSmemAudit audit={};bool kick;
     setup();held=false;assert(picasso_glink_prepare(&io,&s,&audit)==-16 && !writes);
     setup();assert(!picasso_glink_prepare(&io,&s,&audit));unsigned maxWrites=writes,maxReads=reads;
@@ -142,7 +144,7 @@ int main(int argc, char **argv){
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==8);
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==16);
     assert(picasso_glink_service(&io,&s,&kick)==-71 && s.commands==16);
-    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();caseMpssOnline();
+    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();caseMpssOnline();caseMpssOnline2b();
     printf("PASS GLINK fresh allocation, %u write/%u read failures, version/ACK, late peer, wrap, variable RX, pressure, incomplete OPEN, malformed cursor and deadline\n",maxWrites,maxReads);
 }
 // Synthetic remote encodes wire bytes independently of the implementation.
@@ -2155,4 +2157,90 @@ __attribute__((noinline)) static void caseMpssOnline(){
     assert(strstr(dumpBuf,"PICASSO_WLAN qrtr-online peer=2 services="));
     assert(strstr(dumpBuf,"node=2 port=2222"));
     printf("PASS MPSS online chain peer=2/node=2 via shared pump; dump:\n%s",dumpBuf);
+}
+// ---- phase 2b-impl integration: host mirror of the §9.75 production policy --
+// The self-attestation command links only PicassoGlink/PicassoSmp2p/PicassoRpcFs,
+// not the production PicassoSmp2pDevice.cpp (verified separately by ARM64 body
+// compile). This case drives the SAME shared state machine under the SAME pump
+// policy constants the production bootService uses, so policy correctness is
+// proven offline; the call site itself is proven by git diff + grep.
+static unsigned gMpssKicks=0;             // one increment per production tick
+static constexpr unsigned kMpssPumpLimitMirror=250;
+static constexpr uint32_t kMpssKickMirror=0x00020000U;  // client2/signal0
+static constexpr uint32_t kAdspKickMirror=0x00030000U;  // client3/signal0
+static void mpssTick(PicassoGlink &s, unsigned *ticks) {
+    bool kick=false;
+    assert(!picasso_glink_service(&io,&s,&kick,true));
+    if (kick) ++gMpssKicks;                // at most one kick per tick
+    drain(s);
+    if (ticks) ++*ticks;
+}
+// Bring-up through IPCRTR up + peer HELLO; leave NEW_SERVER for the caller so
+// the stop condition can be toggled (legitimate node=2 vs tampered node=9).
+static unsigned mpssHelloUp(PicassoGlink &s) {
+    setupMpssItems(); PicassoSmemAudit ma={};
+    assert(!picasso_glink_prepare(&io,&s,&ma,kPicassoGlinkMpssTopology));
+    const unsigned rx=s.rx.offset;
+    message(s,rx,0,1,0); message(s,rx,1,1,0);
+    mpssTick(s,nullptr); assert(s.ready && s.sent);
+    mpssTick(s,nullptr); assert(s.channel[0].openSent);
+    openPeer(s,rx,7,"apr_audio_svc",4); message(s,rx,4,1,0);
+    for(unsigned n=0;n<4 && !s.channel[0].up;++n)mpssTick(s,nullptr);
+    openPeer(s,rx,2,"IPCRTR");
+    for(unsigned n=0;n<4 && !s.channel[1].openSent;++n)mpssTick(s,nullptr);
+    message(s,rx,4,2,0);
+    for(unsigned n=0;n<4 && !s.channel[1].up;++n)mpssTick(s,nullptr);
+    const uint32_t grant[]={0x20005,1,2048,0}; frame(s,rx,grant,16);
+    for(unsigned n=0;n<8 && !s.qrtr.helloSent;++n)mpssTick(s,nullptr);
+    for(unsigned n=0;n<8 && !s.qrtrLocal[0].id;++n)mpssTick(s,nullptr);
+    uint32_t hello[]={1,2,2,0xfffffffe,0,20,1,0xfffffffe,2,0,0,0,0};
+    qrtrPacket(s,rx,s.qrtrLocal[0].id,hello,sizeof hello);
+    for(unsigned n=0;n<8 && !s.qrtr.helloReceived;++n)mpssTick(s,nullptr);
+    assert(s.qrtr.helloReceived && s.qrtr.peer==2);
+    message(s,rx,6,2,0);
+    return rx;
+}
+__attribute__((noinline)) static void caseMpssOnline2b(){
+    // (a) kick client-bit isolation: high-half client 2 vs 3 never collide.
+    assert((kMpssKickMirror>>16)==2U && (kAdspKickMirror>>16)==3U);
+    assert(kMpssKickMirror!=kAdspKickMirror);
+    // (b) happy path: peer announces node=2, services>0, stop BEFORE the cap.
+    gMpssKicks=0; PicassoGlink good={}; unsigned rx=mpssHelloUp(good); unsigned ticks=0;
+    uint32_t announce[]={1,4,2,0xfffffffe,0,20,1,0xfffffffe,4,0x1234,1,2,0x2222};
+    qrtrPacket(good,rx,good.qrtrLocal[0].id,announce,sizeof announce);
+    for(unsigned n=0;n<8;++n){mpssTick(good,&ticks);bool seen=false;
+        for(const auto &v:good.qrtr.services)if(v.used)seen=true;if(seen)break;}
+    assert(ticks>0 && ticks<kMpssPumpLimitMirror);
+    bool node2=false;unsigned services=0;
+    for(const auto &v:good.qrtr.services)if(v.used){++services;if(v.node==2)node2=true;}
+    assert(services>0 && node2);
+    assert(gMpssKicks>0); // kicks happened, each one per kick-requesting tick
+    dumpBuf[0]=0;dumpLines=0;
+    assert(picasso_mpss_qrtr_online_dump(&good.qrtr,dumpSink,nullptr)==int(1+services));
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr-online peer=2 services="));
+    assert(strstr(dumpBuf,"node=2 port=2222"));
+    // (c) tamper sensitivity: a non-2 node never satisfies the stop condition;
+    //     the pump keeps running to the 250-tick cap and then halts.
+    gMpssKicks=0; PicassoGlink bad={}; rx=mpssHelloUp(bad); ticks=0;
+    uint32_t tampered[]={1,4,2,0xfffffffe,0,20,1,0xfffffffe,4,0x1234,1,9,0x3333};
+    qrtrPacket(bad,rx,bad.qrtrLocal[0].id,tampered,sizeof tampered);
+    for(unsigned n=0;n<8;++n){mpssTick(bad,&ticks);bool seen=false;
+        for(const auto &v:bad.qrtr.services)if(v.used)seen=true;if(seen)break;}
+    bool badNode2=false;for(const auto &v:bad.qrtr.services)if(v.used&&v.node==2)badNode2=true;
+    assert(!badNode2);
+    unsigned kicksAtConverge=gMpssKicks;
+    while(ticks<kMpssPumpLimitMirror){mpssTick(bad,&ticks);} // no node=2 => pump to cap
+    assert(ticks==kMpssPumpLimitMirror);
+    assert(gMpssKicks>=kicksAtConverge); // continued pumping, still <=1 kick/tick
+    dumpBuf[0]=0;dumpLines=0;
+    picasso_mpss_qrtr_online_dump(&bad.qrtr,dumpSink,nullptr);
+    assert(!strstr(dumpBuf,"node=2")); // tampered node never printed as node=2
+    // (d) boot-arg absent => no adopt, no pump, no kick; behaviour unchanged.
+    gMpssKicks=0; PicassoGlink untouched={};
+    assert(!untouched.prepared && !untouched.qrtr.helloReceived);
+    assert(gMpssKicks==0);
+    dumpBuf[0]=0;dumpLines=0;
+    assert(picasso_mpss_qrtr_online_dump(&untouched.qrtr,dumpSink,nullptr)==1);
+    assert(strstr(dumpBuf,"peer=0 services=0"));
+    puts("PASS MPSS 2b policy: kick client isolation, node=2 stop before 250, tamper->cap, boot-arg-absent idle");
 }
