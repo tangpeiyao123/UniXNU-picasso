@@ -22,7 +22,7 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[1]
 # Pinned protocol blueprint (SOURCE-PIN.md). Its msg ids are the ONLY accepted
 # expected values; every one is re-grepped live here, fail-closed on drift.
-BLUEPRINT = Path('D:/k30i-backup/bluesprint/ath10k-ct/qmi_wlfw_v01.h')
+BLUEPRINT = ROOT / 'scripts/tests/fixtures/qmi_wlfw_v01.h'
 PIN_COMMIT = 'fcbdb70debc261f9df6734bbb76d81cdc88e0e26'
 GENERATED = ROOT / 'package/PicassoWlfwMsgIds.generated.h'
 BLUEPRINT_MACROS = [
@@ -127,11 +127,15 @@ def assert_blueprint_pins():
 
 
 def main():
+    global BLUEPRINT
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--cxx', default=shutil.which('clang++'))
     p.add_argument('--zig', action='store_true', help='use "python -m ziglang c++"')
+    p.add_argument('--blueprint', type=Path, default=BLUEPRINT,
+                   help='protocol blueprint header (default: in-repo ISC fixture)')
     a = p.parse_args()
+    BLUEPRINT = a.blueprint
     out = a.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
     cxx = ['python', '-m', 'ziglang', 'c++'] if a.zig else [a.cxx]
