@@ -177,6 +177,42 @@ int picasso_smem_prepare_glink(const PicassoSmemIo *io, wlan_smem_item *desc, wl
     return 0;
 }
 
+// MPSS edge: the modem firmware has already published desc/tx/rx in its private
+// (0,pid) partition. Adopt those exact items by id; no allocation, no SMEM
+// writes, no TCSR mutex. This is deliberately a different branch from
+// picasso_smem_prepare_glink() above: pre-existing items are the input here,
+// not a reason to fail (-17) or to compare against a freshly allocated offset.
+// Geometry is validated from the item table only; peer liveness is not claimed.
+int picasso_smem_prepare_glink_adopt(const PicassoSmemIo *io, uint16_t pid,
+        uint16_t descId, uint16_t txId, uint16_t rxId,
+        wlan_smem_item *desc, wlan_smem_item *tx, wlan_smem_item *rx,
+        PicassoSmemAudit *audit) {
+    if (!io || !io->reader.read || !desc || !tx || !rx || !audit) return -22;
+    *desc = {}; *tx = {}; *rx = {}; *audit = {};
+    audit->phase = "adopt-partition";
+    struct wlan_smem_partition p = {};
+    int error = wlan_smem_partition(&io->reader, 0, pid, &p);
+    if (error) return error; // -2 when the (0,pid) private partition is absent
+    if (p.uncached < 32 || p.uncached > p.cached || p.cached > p.size ||
+        !p.cacheline || (p.cacheline & (p.cacheline - 1)) ||
+        p.offset > WLAN_SMEM_SIZE || p.size > WLAN_SMEM_SIZE - p.offset) return -22;
+    audit->phase = "adopt-items";
+    wlan_smem_item d = {}, t = {}, r = {};
+    if ((error = wlan_smem_find(&io->reader, &p, descId, &d)) ||
+        (error = wlan_smem_find(&io->reader, &p, txId, &t)) ||
+        (error = wlan_smem_find(&io->reader, &p, rxId, &r))) return error;
+    // Fail-stop on impossible or changing geometry; never substitute an id.
+    // The remote owns FIFO_1 and declares its own length, as in receivePipe().
+    if (d.size != 32 || t.size != 16384 ||
+        r.size < 16 || (r.size & 7) || r.size > 65536) return -22;
+    *desc = d; *tx = t; *rx = r;
+    audit->phase = "adopted";
+    audit->index = pid;
+    audit->offset = p.offset; audit->size = p.size;
+    audit->cacheline = p.cacheline; audit->reserved = p.uncached;
+    return 0;
+}
+
 int picasso_smp2p_service(const PicassoSmemIo *io, PicassoSmp2p *s, PicassoSmp2pEvent *event) {
     if (!io || !io->reader.read || !io->write32 || !io->barrier || !s || !event || !s->created || s->failed) return -22;
     *event = {};

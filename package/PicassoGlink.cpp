@@ -398,14 +398,15 @@ int channelWork(const PicassoSmemIo *io, PicassoGlink *s, PicassoGlinkChannel &c
 }
 
 int receivePipe(const PicassoSmemIo *io, PicassoGlink *s) {
+    const PicassoGlinkTopology &topo = s->topo;
     struct wlan_smem_partition p = {}; wlan_smem_item desc = {}, tx = {}, rx = {};
-    int error = wlan_smem_partition(&io->reader, 0, 2, &p);
+    int error = wlan_smem_partition(&io->reader, 0, topo.remotePid, &p);
     if (error) return error;
-    if ((error = wlan_smem_find(&io->reader, &p, 478, &desc)) ||
-        (error = wlan_smem_find(&io->reader, &p, 479, &tx))) return error;
+    if ((error = wlan_smem_find(&io->reader, &p, topo.descId, &desc)) ||
+        (error = wlan_smem_find(&io->reader, &p, topo.txId, &tx))) return error;
     if (desc.offset != s->desc.offset || desc.size != s->desc.size ||
         tx.offset != s->tx.offset || tx.size != s->tx.size) return -22;
-    if ((error = wlan_smem_find(&io->reader, &p, 480, &rx))) return error;
+    if ((error = wlan_smem_find(&io->reader, &p, topo.rxId, &rx))) return error;
     // The remote owns FIFO_1 and declares its length (Linux does not fix it to
     // APPS' 16 KiB). Reject impossible or changing pipe geometry.
     if (rx.size < 16 || (rx.size & 7) || rx.size > 65536 ||
@@ -603,13 +604,20 @@ int receive(const PicassoSmemIo *io, PicassoGlink *s, unsigned command, unsigned
     return fail(s, -95);
 }
 }
-int picasso_glink_prepare(const PicassoSmemIo *io, PicassoGlink *s, PicassoSmemAudit *audit) {
+int picasso_glink_prepare(const PicassoSmemIo *io, PicassoGlink *s, PicassoSmemAudit *audit,
+                          const PicassoGlinkTopology &topo) {
     if (!s) return -22;
     // Aggregate assignment creates a large temporary at -O0, overflowing a
     // small kernel stack despite the caller using static storage. Zero in place.
     auto *bytes = reinterpret_cast<uint8_t *>(s);
     for (unsigned i = 0; i < sizeof(*s); ++i) bytes[i] = 0;
-    int error = picasso_smem_prepare_glink(io, &s->desc, &s->tx, audit);
+    s->topo = topo; // memset above cleared the default; restore the edge choice
+    int error;
+    if (topo.adoptExisting)
+        error = picasso_smem_prepare_glink_adopt(io, topo.remotePid, topo.descId,
+                    topo.txId, topo.rxId, &s->desc, &s->tx, &s->rx, audit);
+    else
+        error = picasso_smem_prepare_glink(io, &s->desc, &s->tx, audit);
     if (error) return fail(s, error);
     auto &c = s->channel[0]; c.used = true; c.supported = true; c.local = 1;
     const char name[] = "apr_audio_svc";
@@ -627,6 +635,9 @@ int picasso_glink_prepare(const PicassoSmemIo *io, PicassoGlink *s, PicassoSmemA
     }
     s->nextIntent = 1; s->apr.token = 0x18300000;
     s->prepared = true; return 0;
+}
+int picasso_glink_prepare(const PicassoSmemIo *io, PicassoGlink *s, PicassoSmemAudit *audit) {
+    return picasso_glink_prepare(io, s, audit, kPicassoGlinkAdspTopology);
 }
 int picasso_glink_service(const PicassoSmemIo *io, PicassoGlink *s, bool *kick,bool elapsed) {
     if (!io || !io->reader.read || !io->write32 || !io->barrier || !s || !kick) return -22;
@@ -744,4 +755,21 @@ void picasso_glink_stop(PicassoGlink *s) {
     if (!s) return;
     fail(s, -104);
     for (auto &c:s->channel) if (c.used && c.supported) clearChannel(s,c);
+}
+// Full-table dump for the MPSS edge's OWN PicassoQrtr instance. The caller
+// supplies both the instance and the sink, so this never reads the ADSP
+// g.qrtr from PicassoSmp2pDevice.cpp. No call site is wired in phase 1.
+int picasso_mpss_qrtr_online_dump(const PicassoQrtr *q, PicassoQrtrOnlineSink sink, void *ctx) {
+    if (!q || !sink) return -22;
+    unsigned services = 0;
+    for (const auto &v : q->services) if (v.used) ++services;
+    sink(ctx, "PICASSO_WLAN qrtr-online peer=%u services=%u\n",
+         unsigned(q->peer), services);
+    unsigned lines = 1;
+    for (const auto &v : q->services) if (v.used) {
+        sink(ctx, "PICASSO_WLAN qrtr service=%x instance=%x node=%u port=%x\n",
+             unsigned(v.service), unsigned(v.instance), unsigned(v.node), unsigned(v.port));
+        ++lines;
+    }
+    return int(lines);
 }

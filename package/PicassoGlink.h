@@ -12,6 +12,23 @@
 #include "PicassoCapture.h"
 enum { PicassoGlinkChannels = 16, PicassoGlinkRemoteIntents = 64,
        PicassoGlinkLocalIntents = 20, PicassoGlinkPacket = 512 };
+// One GLINK SMEM edge. The ADSP values below are the historic defaults: every
+// existing caller keeps byte-for-byte identical behaviour. MPSS is a distinct
+// edge (0,1) with firmware-published items and a different IPCC kick.
+struct PicassoGlinkTopology {
+    uint16_t remotePid;    // SMEM remote pid: 2 = ADSP, 1 = MPSS
+    uint16_t descId, txId, rxId;
+    uint32_t ipccKick;     // reserved for phase-2 IPCC adapter (SEND_ID +0x0c value)
+    bool adoptExisting;    // true: adopt published items, never allocate / touch TCSR
+};
+// lito ADSP: private (0,2), desc478/tx479/rx480, LPASS client3 GLINK signal0.
+static const PicassoGlinkTopology kPicassoGlinkAdspTopology = {
+    2, 478, 479, 480, 0x00030000U, false
+};
+// MPSS: private (0,1), desc478/tx480/rx611, client2 signal0, adopt-only.
+static const PicassoGlinkTopology kPicassoGlinkMpssTopology = {
+    1, 478, 480, 611, 0x00020000U, true
+};
 struct PicassoGlinkChannel {
     char name[32];
     uint16_t local, remote, priority;
@@ -110,13 +127,32 @@ struct PicassoGlink {
     PicassoFastrpc fastrpc;
     PicassoAprProbe apr;
     PicassoQrtr qrtr;
+    // Set by prepare(); ADSP default keeps all existing callers unchanged.
+    PicassoGlinkTopology topo = kPicassoGlinkAdspTopology;
 };
 // Called under the same hardware allocator mutex as SMP2P, before PAS boot.
+// The three-argument form is the original ADSP entry and delegates to the
+// default ADSP topology; the overload selects another edge (e.g. MPSS).
 int picasso_glink_prepare(const PicassoSmemIo *, PicassoGlink *, PicassoSmemAudit *);
+int picasso_glink_prepare(const PicassoSmemIo *, PicassoGlink *, PicassoSmemAudit *,
+                          const PicassoGlinkTopology &);
+// Pure-read adoption of already-published GLINK items on one SMEM edge. No
+// allocation, no writes and no TCSR mutex: the firmware owns these items.
+// Declared here (not in PicassoSmp2p.h) so the kernel-facing list stays fixed.
+int picasso_smem_prepare_glink_adopt(const PicassoSmemIo *, uint16_t pid,
+        uint16_t descId, uint16_t txId, uint16_t rxId,
+        wlan_smem_item *desc, wlan_smem_item *tx, wlan_smem_item *rx,
+        PicassoSmemAudit *audit);
 // Serialized ADSP worker, only while this boot's fresh slave-kernel is ready.
 // At most eight RX commands and a bounded channel/TX pass per call. No waits.
 // Kick IPCC client3/signal0 if set, including when returning TX backpressure.
 int picasso_glink_service(const PicassoSmemIo *, PicassoGlink *, bool *kick, bool elapsed=true);
 // Invalidate all session readiness after fatal/SSR/shutdown; never reset SMEM.
 void picasso_glink_stop(PicassoGlink *);
+// Full-table QRTR online dump for ONE caller-supplied (MPSS) instance. The sink
+// receives literal IOLog-style lines; phase 2 supplies the IOLog adapter and
+// the call site. Phase 1 deliberately wires no call and reads no ADSP state.
+// Returns the number of lines emitted, or -22 on bad arguments.
+typedef void (*PicassoQrtrOnlineSink)(void *ctx, const char *fmt, ...);
+int picasso_mpss_qrtr_online_dump(const PicassoQrtr *, PicassoQrtrOnlineSink, void *);
 #endif

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Real SMEM allocator and GLINK state machine, synthetic peer and faulting I/O.
 #include <assert.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include "PicassoGlink.h"
@@ -8,16 +9,16 @@
 #include "PicassoApr.h"
 static uint8_t ram[WLAN_SMEM_SIZE], before[WLAN_SMEM_SIZE];
 static constexpr uint32_t part=0x1cf000, bytes=0x30000, toc=WLAN_SMEM_SIZE-4096;
-static bool held;static unsigned writes,reads,failWrite,failRead,barriers;
+static bool held;static unsigned writes,reads,failWrite,failRead,barriers,lockCalls;
 static void p32(unsigned at,unsigned v){for(unsigned i=0;i<4;++i)ram[at+i]=uint8_t(v>>(i*8));}
 static unsigned r32(unsigned at){return wlan_sm32(ram+at);}
 static int rd(void *,uint32_t at,void *out,uint32_t n){assert(at<=sizeof ram && n<=sizeof ram-at);if(++reads==failRead)return -5;memcpy(out,ram+at,n);return 0;}
 static int wr(void *,uint32_t at,uint32_t v){assert(at>=part && at<part+bytes && !(at&3));if(++writes==failWrite)return -5;p32(at,v);return 0;}
 static void barrier(void *){++barriers;}
-static bool lock(void *){return held;}
+static bool lock(void *){++lockCalls;return held;}
 static PicassoSmemIo io={{nullptr,rd},wr,barrier,lock};
 static void setup(){
-    memset(ram,0,sizeof ram);writes=reads=failWrite=failRead=barriers=0;held=true;
+    memset(ram,0,sizeof ram);writes=reads=failWrite=failRead=barriers=lockCalls=0;held=true;
     p32(0x5c,12U<<16);p32(toc,0x434f5424);p32(toc+4,1);p32(toc+8,1);
     p32(toc+32,part);p32(toc+36,bytes);p32(toc+44,2U<<16);p32(toc+48,64);
     p32(part,0x54525024);p32(part+4,2U<<16);p32(part+8,bytes);p32(part+12,32);p32(part+16,bytes);
@@ -52,6 +53,7 @@ static void continuousPlayTests();
 static void controlContinuationTests();
 static void captureIntentTests();
 static void captureFastTests();
+static void mpssTopologyTests();
 int main(){
     PicassoGlink s={};PicassoSmemAudit audit={};bool kick;
     setup();held=false;assert(picasso_glink_prepare(&io,&s,&audit)==-16 && !writes);
@@ -137,7 +139,7 @@ int main(){
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==8);
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==16);
     assert(picasso_glink_service(&io,&s,&kick)==-71 && s.commands==16);
-    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();
+    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();
     printf("PASS GLINK fresh allocation, %u write/%u read failures, version/ACK, late peer, wrap, variable RX, pressure, incomplete OPEN, malformed cursor and deadline\n",maxWrites,maxReads);
 }
 // Synthetic remote encodes wire bytes independently of the implementation.
@@ -2018,4 +2020,75 @@ static void captureFastTests() {
     s.apr.play.enabled=true;message(s,rx,14,7,92);
     assert(!picasso_glink_service(&io,&s,&kick,false));drain(s);assert(s.apr.play.pending);
     puts("PASS fast capture refill, committed receive reuse, real intents, playback progress and unchanged deadlines");
+}
+// ---- phase 1: MPSS topology / adopt / MPSS-instance dump (offline only) ----
+static char dumpBuf[4096];
+static unsigned dumpLines;
+static void dumpSink(void *ctx, const char *fmt, ...) {
+    (void)ctx;
+    char line[256];
+    va_list ap; va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    assert(n > 0 && unsigned(n) < sizeof line);
+    assert(strlen(dumpBuf) + unsigned(n) < sizeof dumpBuf);
+    strcat(dumpBuf, line); ++dumpLines;
+}
+// Switch the single TOC entry to MPSS (0,1) and publish desc478/tx480/rx611.
+static void setupMpssItems() {
+    setup();
+    p32(toc+44,1U<<16); p32(part+4,1U<<16); // hosts (0,1) in TOC and partition
+    p32(part+32,   0xa5a5U|(478U<<16)); p32(part+36,32);    p32(part+40,0);
+    p32(part+80,   0xa5a5U|(480U<<16)); p32(part+84,16384); p32(part+88,0);
+    p32(part+16480,0xa5a5U|(611U<<16)); p32(part+16484,4096); p32(part+16488,0);
+    p32(part+12,20592); // uncached free pointer after the three items
+}
+static void mpssTopologyTests(){
+    // 1. ADSP default values and the old entry point preserving them exactly.
+    assert(kPicassoGlinkAdspTopology.remotePid==2);
+    assert(kPicassoGlinkAdspTopology.descId==478);
+    assert(kPicassoGlinkAdspTopology.txId==479);
+    assert(kPicassoGlinkAdspTopology.rxId==480);
+    assert(kPicassoGlinkAdspTopology.ipccKick==0x00030000U);
+    assert(!kPicassoGlinkAdspTopology.adoptExisting);
+    PicassoGlink s={}; PicassoSmemAudit audit={};
+    setup();
+    assert(!picasso_glink_prepare(&io,&s,&audit));
+    assert(s.topo.remotePid==2 && s.topo.rxId==480 && !s.topo.adoptExisting);
+    assert(s.topo.ipccKick==0x00030000U);
+    // 2+3. MPSS topology: adopt branch, rx=611, no allocate and no TCSR mutex.
+    assert(kPicassoGlinkMpssTopology.remotePid==1);
+    assert(kPicassoGlinkMpssTopology.descId==478);
+    assert(kPicassoGlinkMpssTopology.txId==480);
+    assert(kPicassoGlinkMpssTopology.rxId==611);
+    assert(kPicassoGlinkMpssTopology.ipccKick==0x00020000U);
+    assert(kPicassoGlinkMpssTopology.adoptExisting);
+    setupMpssItems();
+    PicassoGlink m={}; PicassoSmemAudit ma={};
+    assert(!picasso_glink_prepare(&io,&m,&ma,kPicassoGlinkMpssTopology));
+    assert(!strcmp(ma.phase,"adopted"));
+    assert(writes==0 && lockCalls==0);
+    assert(m.desc.offset==part+48 && m.desc.size==32);
+    assert(m.tx.offset==part+96 && m.tx.size==16384);
+    assert(m.rx.offset==part+16496 && m.rx.size==4096);
+    assert(m.topo.rxId==611);
+    // Fail-stop: (0,1) partition absent -> no answer, no write, no mutex.
+    setup();
+    PicassoGlink n={}; PicassoSmemAudit na={};
+    assert(picasso_glink_prepare(&io,&n,&na,kPicassoGlinkMpssTopology)==-2);
+    assert(writes==0 && lockCalls==0);
+    // 4. Dump walks the caller-supplied MPSS instance, never ADSP g.qrtr.
+    PicassoQrtr q={}; q.peer=7;
+    q.services[0]={0x45U,1U,9U,0x1111U,true};
+    q.services[1]={0x42U,0x4a01U,9U,0x2222U,true};
+    q.services[2]={0x99U,0U,9U,0x3333U,false};
+    dumpBuf[0]=0; dumpLines=0;
+    assert(picasso_mpss_qrtr_online_dump(&q,dumpSink,nullptr)==3);
+    assert(dumpLines==3);
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr-online peer=7 services=2"));
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr service=45 instance=1 node=9 port=1111"));
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr service=42 instance=4a01 node=9 port=2222"));
+    assert(!strstr(dumpBuf,"service=99"));
+    assert(picasso_mpss_qrtr_online_dump(nullptr,dumpSink,nullptr)==-22);
+    puts("PASS MPSS topology defaults, adopt-not-allocate, rx=611 and MPSS-instance QRTR dump");
 }
