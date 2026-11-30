@@ -25,7 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 MODES = ['normal', 'no-handover', 'lease', 'lease-gpu', 'lease-adsp', 'poisoned',
          'vote-fail', 'aop-fail', 'off-fail', 'init-fail', 'setup-fail', 'auth-fail',
          'reset-fail', 'fw-missing', 'metadata-short', 'metadata-hash', 'stale-peer',
-         'fatal-peer', 'pre-auth-peer', 'timeout', 'lost-ready', 'restart']
+         'fatal-peer', 'pre-auth-peer', 'timeout', 'lost-ready', 'restart', 'keepon']
 
 
 def main():
@@ -62,6 +62,21 @@ def main():
         assert needle in impl, 'missing pinned constant/behavior: ' + needle
     for forbidden in ['0x89200000', '0x02800000', 'glink', 'qmi', 'wlfw', 'ath10k', 'Pas id 1']:
         assert forbidden.lower() not in impl.lower(), 'forbidden symbol in skeleton: ' + forbidden
+    # §9.88: keepAopOn opt-in is pinned here so an accidental removal/rename
+    # cannot silently turn the keepon boot into a no-op. Default stays false.
+    assert 'cfg->keepAopOn = false' in impl, 'keepAopOn default must stay false'
+    assert '!r->cfg->keepAopOn' in impl, 'cleanup aop(false) must be gated by keepAopOn'
+    hdr = (ROOT / 'package/PicassoWlanModemPil.h').read_text(encoding='utf8')
+    assert 'bool keepAopOn' in hdr, 'keepAopOn config field missing'
+    # §9.88 P1 (fresh-eyes): pin the ADAPTER side too. Without this a typo in
+    # the boot-arg literal or the survey gate would pass all host pins yet be
+    # a silent no-op on device -- the exact failure this pin is meant to stop.
+    adapter = (ROOT / 'package/PicassoWlanStage1Adapter.cpp').read_text(encoding='utf8')
+    assert 'sheng-wlan-aop-keepon' in adapter, 'adapter: keepon boot-arg literal missing'
+    assert 'cfg.keepAopOn=true' in adapter, 'adapter: keepon boot-arg does not set cfg'
+    assert 'error == -60 || cfg.keepAopOn' in adapter, 'adapter: survey gate not widened for keepon'
+    assert 'diagSurveyPeer(ctx, nowMs(nullptr), error, error == -60 && !cfg.keepAopOn)' in adapter, \
+        'adapter: keepon survey must be strictly read-only (allowWrites=false)'
 
     # 2) Compile + run the real state machine harness across every mode.
     exe = out / ('pil-host' + ext)
