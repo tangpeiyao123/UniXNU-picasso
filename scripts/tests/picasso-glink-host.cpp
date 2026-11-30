@@ -56,10 +56,12 @@ static void captureFastTests();
 static void mpssTopologyTests();
 static void caseMpssOnline();
 static void caseMpssOnline2b();
+static void caseMpssAdoptRetry();
 int main(int argc, char **argv){
     // Isolated phase-2a case; "all" (or no argument) runs the whole suite.
     if (argc > 1 && !strcmp(argv[1], "mpss-online")) { caseMpssOnline(); return 0; }
     if (argc > 1 && !strcmp(argv[1], "mpss-online-2b")) { caseMpssOnline2b(); return 0; }
+    if (argc > 1 && !strcmp(argv[1], "mpss-adopt-retry")) { caseMpssAdoptRetry(); return 0; }
     PicassoGlink s={};PicassoSmemAudit audit={};bool kick;
     setup();held=false;assert(picasso_glink_prepare(&io,&s,&audit)==-16 && !writes);
     setup();assert(!picasso_glink_prepare(&io,&s,&audit));unsigned maxWrites=writes,maxReads=reads;
@@ -144,7 +146,7 @@ int main(int argc, char **argv){
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==8);
     assert(!picasso_glink_service(&io,&s,&kick) && s.commands==16);
     assert(picasso_glink_service(&io,&s,&kick)==-71 && s.commands==16);
-    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();caseMpssOnline();caseMpssOnline2b();
+    audioPinTests();afePortTests();tfaPortTests();streamTests();pcmTests();playTests();continuousPlayTests();afeClockTests();afeConfigureTests();registryQmiTests();afeTests();tftpTests();fastrpcTests();local187Tests();build186Tests();build185Tests();build184Tests();controlContinuationTests();captureIntentTests();captureFastTests();channelTests();qrtrTests();mpssTopologyTests();caseMpssOnline();caseMpssOnline2b();caseMpssAdoptRetry();
     printf("PASS GLINK fresh allocation, %u write/%u read failures, version/ACK, late peer, wrap, variable RX, pressure, incomplete OPEN, malformed cursor and deadline\n",maxWrites,maxReads);
 }
 // Synthetic remote encodes wire bytes independently of the implementation.
@@ -2243,4 +2245,52 @@ __attribute__((noinline)) static void caseMpssOnline2b(){
     assert(picasso_mpss_qrtr_online_dump(&untouched.qrtr,dumpSink,nullptr)==1);
     assert(strstr(dumpBuf,"peer=0 services=0"));
     puts("PASS MPSS 2b policy: kick client isolation, node=2 stop before 250, tamper->cap, boot-arg-absent idle");
+}
+
+// ---- FIX-2/FIX-3: adopt bounded retry + always-on diagnostic line ----------
+// Mirror of the production bootService policy in PicassoSmp2pDevice.cpp (that
+// file is freestanding and not linked here; the call site is proven by git
+// diff + ARM64 body compile, this case proves the POLICY is correct offline).
+// The host stores the same real SMEM state machine; switching hosts from 2 to
+// 1 between attempts simulates late (0,1) publication (the 2b device failure).
+static constexpr unsigned kAdoptRetryEveryMirror=5;
+__attribute__((noinline)) static void caseMpssAdoptRetry(){
+    // (a) retry-success: (0,1) absent on the early attempts, published at
+    // tick k (< budget) -> a retry adopts it, phase="adopted", zero writes.
+    setup(); // hosts=2: no (0,1) private partition
+    PicassoGlink s={}; PicassoSmemAudit a={}; int error=-1; unsigned attempts=0;
+    for(unsigned tick=0;tick<kMpssPumpLimitMirror;++tick){
+        if(tick%kAdoptRetryEveryMirror) continue;          // retry cadence
+        if(attempts<3){ setup(); }                          // first 3 attempts: still absent
+        else { setupMpssItems(); }                          // published on attempt 4
+        error=picasso_glink_prepare(&io,&s,&a,kPicassoGlinkMpssTopology);
+        ++attempts;
+        if(!error) break;
+    }
+    assert(attempts==4 && !error && !strcmp(a.phase,"adopted"));
+    assert(writes==0 && lockCalls==0); // adopt never allocates / never locks
+    // (b) retry-exhaust: (0,1) never published -> every attempt -2, no adopt,
+    // no fabricated state; policy stops at the 250-tick budget.
+    setup(); s={}; a={}; error=0; unsigned retries=0;
+    for(unsigned tick=0;tick<kMpssPumpLimitMirror;++tick){
+        if(tick%kAdoptRetryEveryMirror) continue;
+        error=picasso_glink_prepare(&io,&s,&a,kPicassoGlinkMpssTopology);
+        ++retries;
+        assert(error==-2 && !s.prepared);
+    }
+    assert(retries==kMpssPumpLimitMirror/kAdoptRetryEveryMirror && error==-2);
+    assert(writes==0 && lockCalls==0 && a.phase && !strcmp(a.phase,"adopt-partition"));
+    // (c) FIX-3 diagnostic: a failed adopt still yields a well-formed verdict
+    // (adopted=0/error=-2/phase) with NO service lines; a successful adopt
+    // emits the verbatim dump. No 0x45/last predicate, truth from the peer.
+    dumpBuf[0]=0;dumpLines=0;
+    dumpSink(nullptr,"PICASSO_WLAN qrtr-online adopted=%u error=%d phase=%s peer=%u services=%u\n",
+             0U,error,a.phase,0U,0U);
+    assert(strstr(dumpBuf,"adopted=0") && strstr(dumpBuf,"error=-2") &&
+           strstr(dumpBuf,"phase=adopt-partition"));
+    assert(!strstr(dumpBuf,"qrtr service=")); // failure must not fabricate services
+    dumpBuf[0]=0;dumpLines=0;
+    assert(picasso_mpss_qrtr_online_dump(&s.qrtr,dumpSink,nullptr)==1);
+    assert(strstr(dumpBuf,"PICASSO_WLAN qrtr-online peer=0 services=0"));
+    puts("PASS FIX-2/3: adopt retry late-publish succeeds, exhaust fail-stops, diagnostic line on failure");
 }

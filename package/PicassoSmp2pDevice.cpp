@@ -29,8 +29,11 @@ static unsigned allocatorGate, started;
 // stage1 AdapterCtx is IOMalloc'd and dies on return, so it is never used here.
 static PicassoGlink gMpssGlink={};
 static unsigned mpssPumpTicks=0;
-static bool mpssAdopted=false, mpssPumpStopped=false;
+static bool mpssAdopted=false, mpssPumpStopped=false, mpssObservationEnabled=false;
+static int mpssAdoptError=0;                 // FIX-3: last adopt error for diagnostic line
+static const char *mpssAdoptPhase="none";    // FIX-3: last adopt phase (string literal, static lifetime)
 static constexpr unsigned kMpssPumpLimit=250;          // 20 ms ticks => ~5 s
+static constexpr unsigned kMpssAdoptRetryEvery=5;      // FIX-2: retry adopt every 5 ticks
 static constexpr uint32_t kMpssGlinkKick=0x00020000U;  // client 2 / signal 0
 // The CI body-extract strips #include <...>, so declare vsnprintf locally to
 // keep the freestanding ARM64 compile clean under -Werror (implicit decl).
@@ -640,25 +643,38 @@ void bootService(void *context) {
     unsigned mpssOnline=0;
     if (!mpssPumpStopped &&
         PE_parse_boot_argn("sheng-wlan-mpss-online", &mpssOnline, sizeof mpssOnline) && mpssOnline==1) {
-        if (!mpssAdopted) {
-            PicassoSmemAudit adoptAudit={};
-            // First tick adopts the firmware-published (0,1) items exactly once.
-            // The 4-arg overload sets the MPSS topology and calls
-            // picasso_smem_prepare_glink_adopt() internally; it reuses this
-            // file's persistent io and never allocates or touches TCSR mutex.
-            int error=picasso_glink_prepare(b->io, &gMpssGlink, &adoptAudit,
-                                            kPicassoGlinkMpssTopology);
-            if (error) {
-                IOLog("PICASSO_WLAN mpss-online adopt error=%d fail-stop\n", error);
-                mpssPumpStopped=true; // fail-stop: no retry, no guessed value
-            } else {
-                mpssAdopted=true; mpssPumpTicks=0;
-                IOLog("PICASSO_WLAN mpss-online adopt ok desc=%x/%x tx=%x/%x rx=%x/%x pid=1\n",
-                      gMpssGlink.desc.offset,gMpssGlink.desc.size,
-                      gMpssGlink.tx.offset,gMpssGlink.tx.size,
-                      gMpssGlink.rx.offset,gMpssGlink.rx.size);
+        mpssObservationEnabled=true; // FIX-3: enable diagnostic dump for this boot
+        if (!mpssAdopted && !mpssPumpStopped) {
+            // FIX-2: bounded adopt retry (PHASE2B-FIX-SPEC.md). The (0,1)
+            // firmware partition may be published later than the first service
+            // tick; the 2b device run showed a first-tick -2 fail-stop. Retry
+            // every kMpssAdoptRetryEvery ticks within the same 250-tick budget,
+            // and only fail-stop when the budget is exhausted. adopt is
+            // read-only (no write, no TCSR mutex), so retry is side-effect free.
+            // No guessed value: each attempt re-reads the real partition.
+            if ((mpssPumpTicks % kMpssAdoptRetryEvery)==0) {
+                PicassoSmemAudit adoptAudit={};
+                int error=picasso_glink_prepare(b->io, &gMpssGlink, &adoptAudit,
+                                                kPicassoGlinkMpssTopology);
+                if (error) {
+                    mpssAdoptError=error;
+                    mpssAdoptPhase=adoptAudit.phase ? adoptAudit.phase : "unknown";
+                } else {
+                    mpssAdopted=true; mpssPumpTicks=0;
+                    mpssAdoptError=0; mpssAdoptPhase="adopted";
+                    IOLog("PICASSO_WLAN mpss-online adopt ok desc=%x/%x tx=%x/%x rx=%x/%x pid=1\n",
+                          gMpssGlink.desc.offset,gMpssGlink.desc.size,
+                          gMpssGlink.tx.offset,gMpssGlink.tx.size,
+                          gMpssGlink.rx.offset,gMpssGlink.rx.size);
+                }
             }
-        } else {
+            ++mpssPumpTicks;
+            if (!mpssAdopted && mpssPumpTicks>=kMpssPumpLimit) {
+                IOLog("PICASSO_WLAN mpss-online adopt exhausted error=%d phase=%s ticks=%u fail-stop\n",
+                      mpssAdoptError, mpssAdoptPhase, mpssPumpTicks);
+                mpssPumpStopped=true; // budget exhausted: no retry, no guessed value
+            }
+        } else if (mpssAdopted) {
             bool kick=false;
             (void)picasso_glink_service(b->io, &gMpssGlink, &kick, true);
             if (kick) mpssGlinkKick(b->device); // at most one kick per tick
@@ -693,11 +709,21 @@ int bootSnapshot(void *context) {
         q.helloSent,q.helloReceived,q.peer,q.received,q.malformed,q.ignored,q.overflow,q.data,q.resumes,q.count,q.error);
     for (const auto &v:q.services) if (v.used)
         IOLog("PICASSO_ADSP qrtr service=%x instance=%x node=%u port=%x\n",v.service,v.instance,v.node,v.port);
-    // ---- §9.75 MPSS QRTR online dump: same file, no extern, no BootEvents
-    // change. Verbatim peer services from the MPSS instance only; no 0x45 or
-    // last= criterion. Silent unless the boot-arg enabled the online chain.
-    if (mpssAdopted)
-        picasso_mpss_qrtr_online_dump(&gMpssGlink.qrtr, mpssQrtrIologSink, nullptr);
+    // ---- §9.75 / FIX-3 MPSS QRTR online dump: same file, no extern, no
+    // BootEvents change. Verbatim peer services from the MPSS instance only;
+    // no 0x45 or last= criterion. FIX-3: emit one diagnostic line whenever the
+    // boot-arg enabled observation, even on adopt failure, so a device-side
+    // failure is a distinguishable FAIL (not a silent INVALID). Values are the
+    // real adopt state; on failure adopted=0 and no fabricated service lines.
+    // boot-arg absent => mpssObservationEnabled false => byte-for-byte unchanged.
+    if (mpssObservationEnabled) {
+        IOLog("PICASSO_WLAN qrtr-online adopted=%u error=%d phase=%s peer=%u services=%u\n",
+              mpssAdopted ? 1U : 0U, mpssAdoptError, mpssAdoptPhase,
+              mpssAdopted ? unsigned(gMpssGlink.qrtr.peer) : 0U,
+              mpssAdopted ? mpssServiceCount(&gMpssGlink.qrtr) : 0U);
+        if (mpssAdopted)
+            picasso_mpss_qrtr_online_dump(&gMpssGlink.qrtr, mpssQrtrIologSink, nullptr);
+    }
     IOLog("PICASSO_ADSP qmi snapshot bound=%u lost=%u received=%u malformed=%u ignored=%u\n",
         q.qmi.bound,q.qmi.lost,q.qmi.received,q.qmi.malformed,q.qmi.ignored);
     if(q.qmi.bound || q.qmi.lost) for(unsigned n=0;n<PicassoQmiDomains;++n) {
