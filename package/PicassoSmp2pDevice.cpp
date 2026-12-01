@@ -642,7 +642,7 @@ void bootService(void *context) {
     // boot-arg is absent the ADSP body above is byte-for-byte unchanged.
     unsigned mpssOnline=0;
     if (!mpssPumpStopped &&
-        PE_parse_boot_argn("sheng-wlan-mpss-online", &mpssOnline, sizeof mpssOnline) && mpssOnline==1) {
+        PE_parse_boot_argn("sheng-wlan-mpss-online", &mpssOnline, sizeof mpssOnline) && (mpssOnline==1 || mpssOnline==3)) {
         mpssObservationEnabled=true; // FIX-3: enable diagnostic dump for this boot
         if (!mpssAdopted && !mpssPumpStopped) {
             // FIX-2: bounded adopt retry (PHASE2B-FIX-SPEC.md). The (0,1)

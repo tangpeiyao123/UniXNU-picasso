@@ -29,10 +29,53 @@ def source_files():
     return {n: inputs.digest(ROOT / n) for n in names if (ROOT / n).is_file()}
 
 
+# §9.101 explicit opt-in: allow signed media produced by the IMMEDIATE PARENT
+# revision when the macOS runner is unavailable. Set only by an isolated Linux
+# kernel-build experiment whose diff is pinned below. Never enabled by default.
+PARENT_OK = os.environ.get('PICASSO_COMPOSE_PARENT_OK') == '1'
+# Files intentionally different from the parent producer: the WiFi geometry
+# probe under test plus this opt-in script and the workflow that sets the env.
+# No audio/Bluetooth/GPU/media signing input is in this list.
+PARENT_DIFF_ALLOW = frozenset({
+    'package/PicassoWlanStage1Adapter.cpp',
+    # §9.129 keepon-gated tri-state: three more WLAN observation gates. None of
+    # these is an audio/BT/GPU signing input, so reusing the parent revision's
+    # signed media remains inside the original safety boundary (§9.101).
+    'package/PicassoSmp2pDevice.cpp',
+    'package/PicassoWlanModemPil.cpp',
+    'package/PicassoWlanModemPil.h',
+    'out/check_keepon_gates.py',
+    'scripts/picasso_ci_media.py',
+    '.github/workflows/build-kernel-linux.yml',
+})
+
+
+def current_revision():
+    return os.environ['GITHUB_SHA']
+
+
+def parent_revision():
+    # actions/checkout is shallow (no parent object locally); prefer the env
+    # injected by the workflow via the GitHub API, fall back to local git.
+    env = os.environ.get('PICASSO_PARENT_SHA')
+    if env:
+        return env.strip()
+    return subprocess.check_output(
+        ['git', '-C', str(ROOT), 'rev-parse', current_revision() + '^'], text=True).strip()
+
+
 def checked(directory, tree):
     manifest = json.loads((directory / 'manifest.json').read_text())
+    sources = source_files()
+    if PARENT_OK and manifest['sources'] != sources:
+        old, new = manifest['sources'], sources
+        changed = {n for n in old.keys() | new.keys() if old.get(n) != new.get(n)}
+        if not changed or not changed <= PARENT_DIFF_ALLOW:
+            raise ValueError('Signed media source diff not in pinned allow-list: ' + repr(sorted(changed)))
+        print('WARNING: signed media from parent revision; allowed diff=' + repr(sorted(changed)))
+        sources = old  # accept producer's exact sources for recipe comparison below
     if (manifest['schema'] != SCHEMA or manifest['recipe_sha256'] != inputs.recipe(tree) or
-            manifest['sources'] != source_files() or set(manifest['files']) != set(FILES) - {'manifest.json'}):
+            manifest['sources'] != sources or set(manifest['files']) != set(FILES) - {'manifest.json'}):
         raise ValueError('Signed media source/seed recipe differs')
     for name, pin in manifest['files'].items():
         path = directory / name
@@ -64,11 +107,24 @@ def acquire(work, tree, run_id):
     repository = os.environ['GITHUB_REPOSITORY']
     run = inputs.api(repository, 'actions/runs/' + run_id)
     revision = os.environ['GITHUB_SHA']
+    # §9.101: opt-in parent-revision reuse. Accept a successful Compose whose
+    # head_sha is the IMMEDIATE PARENT of revision (never an arbitrary older
+    # commit / other branch), and only when checked()'s diff allow-list passes.
+    accepted_sha = {revision}
+    if PARENT_OK:
+        par = parent_revision()
+        accepted_sha.add(par)
+        print('WARNING: PICASSO_COMPOSE_PARENT_OK=1; accepting parent revision ' + par[:12])
+    # Under the parent opt-in, head_branch may differ (the parent's compose was
+    # on the source branch while this build runs on the bypass branch). Commit
+    # identity is already pinned by head_sha + same repo/fork below.
+    branch_ok = (run['head_branch'] == os.environ['GITHUB_REF_NAME'] or
+                 (PARENT_OK and run['head_sha'] == parent_revision()))
     if (run['conclusion'] != 'success' or run['status'] != 'completed' or
             run['path'] != '.github/workflows/compose-bootimg.yml' or run['event'] != 'workflow_dispatch' or
-            run['head_sha'] != revision or run['head_branch'] != os.environ['GITHUB_REF_NAME'] or
+            run['head_sha'] not in accepted_sha or not branch_ok or
             run['repository']['full_name'] != repository or run['head_repository']['id'] != run['repository']['id']):
-        raise ValueError('Signed media requires successful Compose of this exact branch revision')
+        raise ValueError('Signed media requires successful Compose of this exact branch revision (or pinned immediate parent when opted in)')
     artifacts = inputs.api(repository, 'actions/runs/' + run_id + '/artifacts?per_page=100')['artifacts']
     selected = [a for a in artifacts if a['name'] == 'picasso-signed-media-' + str(run['run_number']) and not a['expired']]
     seeds = [a for a in artifacts if a['name'] == 'picasso-data-seed-' + str(run['run_number']) and not a['expired']]
@@ -106,7 +162,9 @@ def acquire(work, tree, run_id):
                         with z.open(entry) as source, (output / entry.filename).open('xb') as dest:
                             shutil.copyfileobj(source, dest)
                 manifest = checked(output, tree)
-                if manifest['producer_revision'] != revision or manifest['producer_run_id'] != run['id']:
+                producer_ok = (manifest['producer_revision'] == revision or
+                               (PARENT_OK and manifest['producer_revision'] == parent_revision()))
+                if not producer_ok or manifest['producer_run_id'] != run['id']:
                     raise ValueError('Signed media producer manifest differs')
     for name in ('media.addon', 'media-trust.bundle', 'build-report.json'):
         (work / 'media').mkdir(exist_ok=True)

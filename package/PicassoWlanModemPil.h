@@ -66,6 +66,13 @@ struct WlanModemPilConfig {
     uint32_t handoverBit;
     uint32_t stopAckBit;
     uint32_t rails;          // 2 MSS proxy rails (cx.lvl, mss.lvl)
+    // §9.129: keep the AOP modem image ON across the boot instead of issuing
+    // the cleanup aop(false) in stop(). The 2b run showed PAS fully successful
+    // but cleanup aop(false) returning -57 (QmpDisconnected), which dropped the
+    // console before the MPSS peer-link observation window. Default false
+    // preserves the original ordered shutdown. Opt-in via the tri-state
+    // sheng-wlan-mpss-online=3 encoding (no new boot-arg literal).
+    bool keepAopOn;
     // Caller-supplied metadata staging buffer (>= metadataBytes). This moves the
     // 0x3000-byte metadata out of Run's stack frame; on-device 16 KB kernel
     // stacks otherwise overflow once chunk[4096]/buf[4096] nesting is counted.
